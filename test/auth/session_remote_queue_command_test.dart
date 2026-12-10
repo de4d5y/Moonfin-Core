@@ -57,16 +57,45 @@ class _EpisodeItemsApi extends Fake implements ItemsApi {
   };
 }
 
+class _RecordingSessionApi extends Fake implements SessionApi {
+  final List<({String sessionId, String name, Map<String, String>? arguments})>
+  generalCommands = [];
+
+  @override
+  Future<void> sendGeneralCommand(
+    String sessionId,
+    String commandName, {
+    Map<String, String>? arguments,
+  }) async {
+    generalCommands.add((
+      sessionId: sessionId,
+      name: commandName,
+      arguments: arguments,
+    ));
+  }
+}
+
 class _EpisodeClient extends Fake implements MediaServerClient {
   @override
   final ItemsApi itemsApi = _EpisodeItemsApi();
+
+  @override
+  final _RecordingSessionApi sessionApi = _RecordingSessionApi();
+
+  @override
+  DeviceInfo get deviceInfo => const DeviceInfo(
+    id: 'tv-device',
+    name: 'Living Room TV',
+    appName: 'Moonfin',
+    appVersion: 'test',
+  );
 }
 
 class _EpisodeClientFactory extends Fake implements MediaServerClientFactory {
-  final _client = _EpisodeClient();
+  final client = _EpisodeClient();
 
   @override
-  MediaServerClient? getClientIfExists(String serverId) => _client;
+  MediaServerClient? getClientIfExists(String serverId) => client;
 }
 
 class _QueueRecordingManager extends Fake implements PlaybackManager {
@@ -166,11 +195,14 @@ void main() {
     return router;
   }
 
-  SessionRepository createReceiver(GoRouter router) => SessionRepository(
+  SessionRepository createReceiver(
+    GoRouter router, {
+    _EpisodeClientFactory? clients,
+  }) => SessionRepository(
     _FakeAuthStore(),
     _FakeAuthPrefs(),
     _FakeCredentialStore(),
-    _EpisodeClientFactory(),
+    clients ?? _EpisodeClientFactory(),
     _FakeSocketHandler(),
     _FakeServerRepository(),
     _FakeUserRepository(),
@@ -476,5 +508,141 @@ void main() {
       ['ep-0', 'ep-a', 'ep-b', 'ep-3'],
     );
     expect(manager.queueService.currentIndex, 0);
+  });
+
+  testWidgets('queue sync pushes immediate snapshot, broadcasts updates with increasing revision, and stops on unsync', (
+    tester,
+  ) async {
+    final router = await mountRouter(tester);
+    final clients = _EpisodeClientFactory();
+    final receiver = createReceiver(router, clients: clients);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox());
+      receiver.dispose();
+      router.dispose();
+    });
+
+    manager.queueService.setQueue(
+      [_ep('ep-0'), _ep('ep-1'), _ep('ep-2')],
+      startIndex: 1,
+    );
+    final id1 = manager.queueService.currentPlaylistItemId!;
+
+    await receiver.handleRemoteCommandForTest(
+      GeneralCommandMessage(
+        name: RemoteQueueProtocol.commandName,
+        arguments: RemoteQueueProtocol.syncArgs(replySessionId: 'phone-session'),
+      ),
+    );
+
+    final commands = clients.client.sessionApi.generalCommands;
+    expect(commands, hasLength(1));
+    expect(commands.single.sessionId, 'phone-session');
+    expect(commands.single.name, RemoteQueueProtocol.commandName);
+
+    final assembler = RemoteQueueSnapshotAssembler();
+    final firstChunk = RemoteQueueProtocol.parseSnapshotChunk(
+      commands.single.arguments!,
+    )!;
+    final firstSnapshot = assembler.addChunk(firstChunk)!;
+    expect(firstSnapshot.sourceDeviceId, 'tv-device');
+    expect(firstSnapshot.currentPlaylistItemId, id1);
+    expect(firstSnapshot.currentIndex, 1);
+    expect(
+      firstSnapshot.entries.map((e) => e.itemId).toList(),
+      ['ep-0', 'ep-1', 'ep-2'],
+    );
+
+    // Mutate queue while phone is subscribed -> debounced broadcast fires.
+    manager.queueService.insertNext(_ep('ep-next'));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.pump();
+
+    expect(commands, hasLength(2));
+    final secondChunk = RemoteQueueProtocol.parseSnapshotChunk(
+      commands.last.arguments!,
+    )!;
+    final secondSnapshot = assembler.addChunk(secondChunk)!;
+    expect(secondSnapshot.revision, greaterThan(firstSnapshot.revision));
+    expect(
+      secondSnapshot.entries.map((e) => e.itemId).toList(),
+      ['ep-0', 'ep-1', 'ep-next', 'ep-2'],
+    );
+    expect(secondSnapshot.currentPlaylistItemId, id1);
+
+    // Unsync stops subsequent queue change broadcasts.
+    await receiver.handleRemoteCommandForTest(
+      GeneralCommandMessage(
+        name: RemoteQueueProtocol.commandName,
+        arguments: RemoteQueueProtocol.unsyncArgs(
+          replySessionId: 'phone-session',
+        ),
+      ),
+    );
+    manager.queueService.removeAt(2);
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.pump();
+    expect(commands, hasLength(2));
+  });
+
+  testWidgets('incoming snapshot command is ignored on receiver', (tester) async {
+    final router = await mountRouter(tester);
+    final clients = _EpisodeClientFactory();
+    final receiver = createReceiver(router, clients: clients);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox());
+      receiver.dispose();
+      router.dispose();
+    });
+
+    final chunks = RemoteQueueProtocol.buildSnapshotChunks(
+      sourceDeviceId: 'tv-device',
+      revision: 1,
+      currentPlaylistItemId: 'playlistItem0',
+      currentIndex: 0,
+      entries: const [
+        RemoteQueueEntry(itemId: 'ep-1', playlistItemId: 'playlistItem0'),
+      ],
+    );
+
+    await receiver.handleRemoteCommandForTest(
+      GeneralCommandMessage(
+        name: RemoteQueueProtocol.commandName,
+        arguments: chunks.single,
+      ),
+    );
+
+    expect(manager.playCalls, isEmpty);
+    expect(manager.playFromQueueCalls, isEmpty);
+    expect(manager.stopCalls, 0);
+    expect(clients.client.sessionApi.generalCommands, isEmpty);
+  });
+
+  test('multi-chunk snapshot encodes and reassembles cleanly even out of order', () {
+    final entries = [
+      for (var i = 0; i < 250; i++)
+        RemoteQueueEntry(itemId: 'ep-$i', playlistItemId: 'playlistItem$i'),
+    ];
+    final chunks = RemoteQueueProtocol.buildSnapshotChunks(
+      sourceDeviceId: 'tv-device',
+      revision: 42,
+      currentPlaylistItemId: 'playlistItem205',
+      currentIndex: 205,
+      entries: entries,
+    );
+    expect(chunks, hasLength(2));
+
+    final assembler = RemoteQueueSnapshotAssembler();
+    expect(
+      assembler.addChunk(RemoteQueueProtocol.parseSnapshotChunk(chunks[1])!),
+      isNull,
+    );
+    final assembled = assembler.addChunk(
+      RemoteQueueProtocol.parseSnapshotChunk(chunks[0])!,
+    )!;
+
+    expect(assembled.entries, entries);
+    expect(assembled.currentIndex, 205);
+    expect(assembled.currentPlaylistItemId, 'playlistItem205');
   });
 }

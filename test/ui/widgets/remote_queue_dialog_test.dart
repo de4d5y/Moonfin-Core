@@ -4,6 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get_it/get_it.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:moonfin/data/services/cast/cast_service.dart';
+import 'package:moonfin/data/services/cast/cast_target.dart';
+import 'package:moonfin/data/services/remote_control_session_service.dart';
 import 'package:moonfin/data/services/remote_queue_protocol.dart';
 import 'package:moonfin/data/services/socket_handler.dart';
 import 'package:moonfin/l10n/app_localizations.dart';
@@ -94,6 +97,14 @@ class _Socket extends Fake implements SocketHandler {
 
   @override
   Stream<ServerWebSocketMessage> get events => controller.stream;
+}
+
+class _CastService extends Fake implements CastService {
+  @override
+  final ValueNotifier<CastTargetKind?> activeKindNotifier = ValueNotifier(null);
+
+  @override
+  final ValueNotifier<CastTarget?> activeTargetNotifier = ValueNotifier(null);
 }
 
 void main() {
@@ -455,4 +466,139 @@ void main() {
 
     await closeDialog(tester);
   });
+
+  for (final withSessionService in [false, true]) {
+    testWidgets(
+      'syncs full queue via snapshot when server returns empty NowPlayingQueue (withSessionService: $withSessionService)',
+      (tester) async {
+        RemoteControlSessionService? remoteSessions;
+        _CastService? cast;
+        if (withSessionService) {
+          cast = _CastService();
+          remoteSessions = RemoteControlSessionService(
+            socketHandler: socket,
+            castService: cast,
+            activeClient: () => GetIt.instance<MediaServerClient>(),
+          );
+          GetIt.instance.registerSingleton<RemoteControlSessionService>(
+            remoteSessions,
+          );
+          addTearDown(() {
+            remoteSessions?.dispose();
+            cast?.activeKindNotifier.dispose();
+            cast?.activeTargetNotifier.dispose();
+          });
+        }
+
+        api.sessions = [
+          moonfinSession(
+            id: 'tv-1',
+            nowPlayingItemId: 'ep-2',
+            nowPlayingName: 'Second Episode',
+            playlistItemId: 'playlistItem1',
+            queue: const [],
+          ),
+          {
+            'Id': 'phone-session',
+            'DeviceId': 'phone',
+            'DeviceName': 'Phone',
+            'Client': 'Moonfin',
+            'SupportsMediaControl': true,
+            'SupportsRemoteControl': true,
+          },
+        ];
+
+        await openDialog(tester, initialShowQueue: false);
+
+        final syncCalls = api.generalCommands
+            .where(
+              (cmd) =>
+                  cmd.name == RemoteQueueProtocol.commandName &&
+                  cmd.arguments?[RemoteQueueProtocol.actionKey] ==
+                      RemoteQueueProtocol.actionSync,
+            )
+            .toList();
+        expect(syncCalls, hasLength(1));
+        expect(syncCalls.single.sessionId, 'tv-1');
+        expect(
+          syncCalls.single.arguments?[RemoteQueueProtocol.replySessionIdKey],
+          'phone-session',
+        );
+
+        final chunks = RemoteQueueProtocol.buildSnapshotChunks(
+          sourceDeviceId: 'device-tv-1',
+          revision: 1,
+          currentPlaylistItemId: 'playlistItem1',
+          currentIndex: 1,
+          entries: const [
+            RemoteQueueEntry(itemId: 'ep-1', playlistItemId: 'playlistItem0'),
+            RemoteQueueEntry(itemId: 'ep-2', playlistItemId: 'playlistItem1'),
+            RemoteQueueEntry(itemId: 'ep-3', playlistItemId: 'playlistItem2'),
+          ],
+        );
+        for (final chunk in chunks) {
+          socket.controller.add(
+            GeneralCommandMessage(
+              name: RemoteQueueProtocol.commandName,
+              arguments: chunk,
+            ),
+          );
+        }
+        await tester.pumpAndSettle();
+
+        final preview = find.byKey(const ValueKey('remote-open-queue'));
+        expect(preview, findsOneWidget);
+        expect(
+          find.descendant(
+            of: preview,
+            matching: find.text('Playback queue · 2 / 3'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: preview,
+            matching: find.text('Up Next: Third Episode'),
+          ),
+          findsOneWidget,
+        );
+
+        await tester.ensureVisible(preview);
+        await tester.tap(preview);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('playlistItem0')), findsOneWidget);
+        expect(find.byKey(const ValueKey('playlistItem1')), findsOneWidget);
+        expect(find.byKey(const ValueKey('playlistItem2')), findsOneWidget);
+        expect(find.text('First Episode'), findsOneWidget);
+        expect(find.text('Second Episode'), findsOneWidget);
+        expect(find.text('Third Episode'), findsOneWidget);
+        expect(find.text('Show · S1 E2'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('playlistItem1')),
+            matching: find.byIcon(Icons.equalizer_rounded),
+          ),
+          findsOneWidget,
+        );
+
+        await closeDialog(tester);
+
+        final unsyncCalls = api.generalCommands
+            .where(
+              (cmd) =>
+                  cmd.name == RemoteQueueProtocol.commandName &&
+                  cmd.arguments?[RemoteQueueProtocol.actionKey] ==
+                      RemoteQueueProtocol.actionUnsync,
+            )
+            .toList();
+        expect(unsyncCalls, hasLength(1));
+        expect(unsyncCalls.single.sessionId, 'tv-1');
+        expect(
+          unsyncCalls.single.arguments?[RemoteQueueProtocol.replySessionIdKey],
+          'phone-session',
+        );
+      },
+    );
+  }
 }

@@ -19,6 +19,10 @@ class RemoteControlSessionService extends ChangeNotifier {
   List<Map<String, dynamic>> _sessions = const [];
   String? _selectedSessionId;
   String? _selectedDeviceId;
+  String? _selfSessionId;
+  final RemoteQueueSnapshotAssembler _snapshotAssembler =
+      RemoteQueueSnapshotAssembler();
+  final Map<String, RemoteQueueSnapshot> _syncedQueuesByDeviceId = {};
   DateTime? _lastFetchedAt;
   int _generation = 0;
   int _inFlightGeneration = -1;
@@ -49,6 +53,11 @@ class RemoteControlSessionService extends ChangeNotifier {
   List<Map<String, dynamic>> get sessions => List.unmodifiable(_sessions);
 
   String? get selectedSessionId => _selectedSessionId;
+
+  String? get selfSessionId => _selfSessionId;
+
+  RemoteQueueSnapshot? syncedQueueForSession(Map<String, dynamic> session) =>
+      _syncedQueuesByDeviceId[session['DeviceId']?.toString()];
 
   Map<String, dynamic>? get selectedSession {
     final id = _selectedSessionId;
@@ -163,10 +172,50 @@ class RemoteControlSessionService extends ChangeNotifier {
     _sessions = const [];
     _selectedSessionId = null;
     _selectedDeviceId = null;
+    _selfSessionId = null;
+    _syncedQueuesByDeviceId.clear();
+    _snapshotAssembler.clear();
     _lastFetchedAt = null;
     if (!_disposed) {
       notifyListeners();
     }
+  }
+
+  Future<void> requestQueueSync(Map<String, dynamic> session) async {
+    if (_disposed || !RemoteQueueProtocol.supportsMoonfinQueueControl(session)) {
+      return;
+    }
+    final sessionId = session['Id']?.toString();
+    final replyId = _selfSessionId;
+    if (sessionId == null ||
+        sessionId.isEmpty ||
+        replyId == null ||
+        replyId.isEmpty) {
+      return;
+    }
+    await _requireClient().sessionApi.sendGeneralCommand(
+      sessionId,
+      RemoteQueueProtocol.commandName,
+      arguments: RemoteQueueProtocol.syncArgs(replySessionId: replyId),
+    );
+  }
+
+  Future<void> stopQueueSync(Map<String, dynamic> session) async {
+    final sessionId = session['Id']?.toString();
+    final replyId = _selfSessionId;
+    if (sessionId == null ||
+        sessionId.isEmpty ||
+        replyId == null ||
+        replyId.isEmpty) {
+      return;
+    }
+    try {
+      await _requireClient().sessionApi.sendGeneralCommand(
+        sessionId,
+        RemoteQueueProtocol.commandName,
+        arguments: RemoteQueueProtocol.unsyncArgs(replySessionId: replyId),
+      );
+    } catch (_) {}
   }
 
   Future<void> sendPlayNext(String sessionId, List<String> itemIds) async {
@@ -303,9 +352,18 @@ class RemoteControlSessionService extends ChangeNotifier {
       case SessionsMessage(:final sessions):
         _applySessionsSnapshot(sessions);
       case SessionEndedMessage(:final sessionId):
-        final hadSession = _sessions.any(
-          (s) => s['Id']?.toString() == sessionId,
-        );
+        String? endedDeviceId;
+        var hadSession = false;
+        for (final s in _sessions) {
+          if (s['Id']?.toString() == sessionId) {
+            hadSession = true;
+            endedDeviceId ??= s['DeviceId']?.toString();
+          }
+        }
+        if (endedDeviceId != null) {
+          _syncedQueuesByDeviceId.remove(endedDeviceId);
+          _snapshotAssembler.removeDevice(endedDeviceId);
+        }
         if (hadSession || _selectedSessionId == sessionId) {
           _sessions = List.unmodifiable([
             for (final s in _sessions)
@@ -319,7 +377,26 @@ class RemoteControlSessionService extends ChangeNotifier {
         }
       case PlayMessage():
       case PlaystateMessage():
-      case GeneralCommandMessage():
+        if (_sessions.isNotEmpty || _selectedSessionId != null) {
+          _scheduleRefresh();
+        }
+      case GeneralCommandMessage(:final name, :final arguments):
+        if (RemoteQueueProtocol.isQueueSnapshotCommand(name, arguments)) {
+          final chunk = RemoteQueueProtocol.parseSnapshotChunk(arguments);
+          if (chunk != null &&
+              chunk.sourceDeviceId != _safeDeviceId(_activeClient())) {
+            final snapshot = _snapshotAssembler.addChunk(chunk);
+            if (snapshot != null) {
+              if (snapshot.entries.isEmpty) {
+                _syncedQueuesByDeviceId.remove(snapshot.sourceDeviceId);
+              } else {
+                _syncedQueuesByDeviceId[snapshot.sourceDeviceId] = snapshot;
+              }
+              notifyListeners();
+            }
+          }
+          return;
+        }
         if (_sessions.isNotEmpty || _selectedSessionId != null) {
           _scheduleRefresh();
         }
@@ -398,15 +475,40 @@ class RemoteControlSessionService extends ChangeNotifier {
     _lastFetchedAt = DateTime.now();
     final selfId = selfDeviceId ?? _safeDeviceId(_activeClient());
     final filtered = <Map<String, dynamic>>[];
+    String? matchedSelfId;
+    var matchedSelfPreferred = false;
     for (final session in _mergeUniqueSessions(rawSessions)) {
       final deviceId = session['DeviceId']?.toString();
       if (selfId != null && deviceId != null && deviceId == selfId) {
+        final sid = session['Id']?.toString();
+        if (sid != null && sid.isNotEmpty) {
+          final isPreferred =
+              session['IsActive'] == true ||
+              session['SupportsRemoteControl'] == true;
+          if (matchedSelfId == null ||
+              (!matchedSelfPreferred && isPreferred)) {
+            matchedSelfId = sid;
+            matchedSelfPreferred = isPreferred;
+          }
+        }
         continue;
       }
       if (_isPotentiallyControllable(session)) {
         filtered.add(session);
       }
     }
+    if (matchedSelfId != null) {
+      _selfSessionId = matchedSelfId;
+    }
+
+    final activePlayingDevices = <String>{
+      for (final session in filtered)
+        if (session['NowPlayingItem'] is Map && session['DeviceId'] != null)
+          session['DeviceId'].toString(),
+    };
+    _syncedQueuesByDeviceId.removeWhere(
+      (deviceId, _) => !activePlayingDevices.contains(deviceId),
+    );
 
     if (_selectedSessionId != null) {
       Map<String, dynamic>? match;

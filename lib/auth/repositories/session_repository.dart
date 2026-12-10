@@ -162,6 +162,13 @@ class SessionRepository {
   Timer? _socketIdleTimer;
   bool _socketSuspended = false;
 
+  static const Duration _queueSyncTtl = Duration(minutes: 10);
+  static const int _maxQueueSyncSubscribers = 8;
+  final Map<String, DateTime> _queueSyncSubscribers = {};
+  StreamSubscription<void>? _queueSyncSub;
+  Timer? _queueSyncDebounce;
+  int _queueSyncRevision = DateTime.now().millisecondsSinceEpoch;
+
   final _stateController = StreamController<SessionState>.broadcast();
 
   SessionRepository(
@@ -417,6 +424,7 @@ class SessionRepository {
     if (GetIt.instance.isRegistered<RemoteControlSessionService>()) {
       GetIt.instance<RemoteControlSessionService>().clear();
     }
+    _clearQueueSyncSubscribers();
     resetUserScopedSingletons();
     setActiveStreamResolver(client);
     _cancelSocketIdleTimer();
@@ -1139,6 +1147,7 @@ class SessionRepository {
     if (GetIt.instance.isRegistered<RemoteControlSessionService>()) {
       GetIt.instance<RemoteControlSessionService>().clear();
     }
+    _clearQueueSyncSubscribers();
     _socketHandler.disconnect();
 
     if (serverId != null) {
@@ -1347,11 +1356,19 @@ class SessionRepository {
 
   Future<void> _handleRemoteCommand(ServerWebSocketMessage event) async {
     switch (event) {
+      case SessionEndedMessage(:final sessionId):
+        _removeQueueSyncSubscriber(sessionId);
       case PlayMessage():
         await _handlePlayMessage(event);
       case PlaystateMessage():
         await _handlePlaystateMessage(event);
       case GeneralCommandMessage():
+        if (RemoteQueueProtocol.isQueueSnapshotCommand(
+          event.name,
+          event.arguments,
+        )) {
+          return;
+        }
         if (const {
           'setvolume',
           'volumeup',
@@ -2014,8 +2031,172 @@ class SessionRepository {
         final dest = targetIndex.clamp(0, queue.length - 1);
         if (fromIndex == dest) return;
         queue.moveItem(fromIndex, dest);
+      case RemoteQueueProtocol.actionSync:
+        final replySessionId =
+            args[RemoteQueueProtocol.replySessionIdKey]?.trim() ?? '';
+        if (replySessionId.isEmpty) return;
+        _subscribeQueueSync(manager, replySessionId);
+        await _pushQueueSnapshotTo(manager, [replySessionId]);
+      case RemoteQueueProtocol.actionUnsync:
+        final replySessionId =
+            args[RemoteQueueProtocol.replySessionIdKey]?.trim() ?? '';
+        if (replySessionId.isNotEmpty) {
+          _removeQueueSyncSubscriber(replySessionId);
+        }
+      case RemoteQueueProtocol.actionSnapshot:
+        return;
       default:
         break;
+    }
+  }
+
+  void _subscribeQueueSync(PlaybackManager manager, String replySessionId) {
+    final now = DateTime.now();
+    _queueSyncSubscribers.removeWhere((_, expiresAt) => !expiresAt.isAfter(now));
+    if (!_queueSyncSubscribers.containsKey(replySessionId) &&
+        _queueSyncSubscribers.length >= _maxQueueSyncSubscribers) {
+      String? oldestId;
+      DateTime? oldestExpiry;
+      for (final entry in _queueSyncSubscribers.entries) {
+        if (oldestExpiry == null || entry.value.isBefore(oldestExpiry)) {
+          oldestId = entry.key;
+          oldestExpiry = entry.value;
+        }
+      }
+      if (oldestId != null) {
+        _queueSyncSubscribers.remove(oldestId);
+      }
+    }
+    _queueSyncSubscribers[replySessionId] = now.add(_queueSyncTtl);
+    _queueSyncSub ??= manager.queueService.queueChangedStream.listen(
+      (_) => _scheduleQueueSnapshotBroadcast(manager),
+    );
+  }
+
+  void _removeQueueSyncSubscriber(String sessionId) {
+    _queueSyncSubscribers.remove(sessionId);
+    if (_queueSyncSubscribers.isEmpty) {
+      _queueSyncSub?.cancel();
+      _queueSyncSub = null;
+      _queueSyncDebounce?.cancel();
+      _queueSyncDebounce = null;
+    }
+  }
+
+  void _clearQueueSyncSubscribers() {
+    _queueSyncSubscribers.clear();
+    _queueSyncSub?.cancel();
+    _queueSyncSub = null;
+    _queueSyncDebounce?.cancel();
+    _queueSyncDebounce = null;
+  }
+
+  void _scheduleQueueSnapshotBroadcast(PlaybackManager manager) {
+    final now = DateTime.now();
+    _queueSyncSubscribers.removeWhere((_, expiresAt) => !expiresAt.isAfter(now));
+    if (_queueSyncSubscribers.isEmpty) {
+      _clearQueueSyncSubscribers();
+      return;
+    }
+    _queueSyncDebounce?.cancel();
+    _queueSyncDebounce = Timer(const Duration(milliseconds: 50), () {
+      _queueSyncDebounce = null;
+      if (_stateController.isClosed || _queueSyncSubscribers.isEmpty) return;
+      unawaited(
+        _pushQueueSnapshotTo(
+          manager,
+          _queueSyncSubscribers.keys.toList(growable: false),
+        ),
+      );
+    });
+  }
+
+  bool _isPrerollItem(dynamic item) {
+    if (item == null) return false;
+    try {
+      if (item is Map) return item['__moonfinIsPreroll'] == true;
+      final dynamic dynItem = item;
+      final rawData = dynItem.rawData;
+      return rawData is Map && rawData['__moonfinIsPreroll'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _pushQueueSnapshotTo(
+    PlaybackManager manager,
+    List<String> subscriberIds,
+  ) async {
+    if (_stateController.isClosed || subscriberIds.isEmpty) return;
+    final serverId = _activeServerId;
+    final client = serverId == null
+        ? null
+        : _clientFactory.getClientIfExists(serverId);
+    if (client == null) return;
+
+    String sourceDeviceId;
+    try {
+      sourceDeviceId = client.deviceInfo.id;
+    } catch (_) {
+      return;
+    }
+    if (sourceDeviceId.isEmpty) return;
+
+    final queue = manager.queueService;
+    final items = queue.items;
+    final entryIds = queue.entryIds;
+    final count = items.length < entryIds.length
+        ? items.length
+        : entryIds.length;
+    final entries = <RemoteQueueEntry>[];
+    for (var i = 0; i < count; i++) {
+      final raw = items[i];
+      if (raw == null || raw is String || _isPrerollItem(raw)) continue;
+      String itemId;
+      try {
+        itemId = MediaStreamResolver.extractItemId(raw);
+      } catch (_) {
+        continue;
+      }
+      if (itemId.isEmpty) continue;
+      entries.add(
+        RemoteQueueEntry(itemId: itemId, playlistItemId: entryIds[i]),
+      );
+    }
+
+    final currentPlaylistItemId = queue.currentPlaylistItemId;
+    final currentIndex = currentPlaylistItemId == null
+        ? -1
+        : entries.indexWhere((e) => e.playlistItemId == currentPlaylistItemId);
+
+    final chunks = RemoteQueueProtocol.buildSnapshotChunks(
+      sourceDeviceId: sourceDeviceId,
+      revision: ++_queueSyncRevision,
+      currentPlaylistItemId: currentPlaylistItemId,
+      currentIndex: currentIndex,
+      entries: entries,
+    );
+
+    for (final targetSessionId in subscriberIds) {
+      if (_stateController.isClosed ||
+          !_queueSyncSubscribers.containsKey(targetSessionId)) {
+        continue;
+      }
+      try {
+        for (final chunk in chunks) {
+          if (_stateController.isClosed ||
+              !_queueSyncSubscribers.containsKey(targetSessionId)) {
+            break;
+          }
+          await client.sessionApi.sendGeneralCommand(
+            targetSessionId,
+            RemoteQueueProtocol.commandName,
+            arguments: chunk,
+          );
+        }
+      } catch (_) {
+        _removeQueueSyncSubscriber(targetSessionId);
+      }
     }
   }
 
@@ -2118,6 +2299,7 @@ class SessionRepository {
   }
 
   void dispose() {
+    _clearQueueSyncSubscribers();
     _remoteVolumeGeneration++;
     _remoteNavigationGeneration++;
     _remoteKeys.releaseAll();
