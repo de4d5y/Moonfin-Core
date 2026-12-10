@@ -97,6 +97,7 @@ import '../../widgets/adaptive/sf_symbol.dart';
 import '../../widgets/book/book_navigation.dart';
 import '../../widgets/settings/settings_panel.dart';
 import '../../widgets/add_to_playlist_dialog.dart';
+import '../../widgets/remote_queue_actions.dart';
 import '../../widgets/logo_view.dart';
 import '../../widgets/media_card.dart';
 import '../../widgets/marquee_text.dart';
@@ -19450,7 +19451,9 @@ class _TrackTileState extends State<TrackTile> with FocusStateMixin {
       context,
       track: widget.track,
       onPlay: widget.onTap,
-      onPlayNext: () => manager.queueService.insertNext(widget.track),
+      onPlayNext: () => hasActiveRemoteQueueTarget(widget.track)
+          ? unawaited(queueItemNext(context, widget.track))
+          : manager.queueService.insertNext(widget.track),
       onViewDetails: () {
         context.push(
           Destinations.itemOrPhoto(
@@ -19461,7 +19464,9 @@ class _TrackTileState extends State<TrackTile> with FocusStateMixin {
           ),
         );
       },
-      onAddToQueue: () => manager.queueService.addToQueue(widget.track),
+      onAddToQueue: () => hasActiveRemoteQueueTarget(widget.track)
+          ? unawaited(queueItemLast(context, widget.track))
+          : manager.queueService.addToQueue(widget.track),
       onAddToPlaylist: () => AddToPlaylistDialog.show(
         context,
         itemIds: [widget.track.id],

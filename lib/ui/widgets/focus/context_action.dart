@@ -33,6 +33,7 @@ import '../change_artwork_dialog.dart';
 import '../identify_dialog.dart';
 import '../merged_copy_picker.dart';
 import '../overlay_sheet.dart';
+import '../remote_queue_actions.dart';
 
 class ItemContextAction {
   final IconData icon;
@@ -115,6 +116,8 @@ bool isContextMediaType(String? type) =>
     type == 'Season' ||
     type == 'Audio' ||
     type == 'MusicAlbum' ||
+    type == 'MusicVideo' ||
+    type == 'Video' ||
     type == 'BoxSet';
 
 /// Marks [item] watched or a favorite on every server that holds it and names
@@ -275,6 +278,14 @@ List<ItemContextAction> contextActionsFor(
             Destinations.item(item.id, serverId: item.serverId, autoPlay: true),
           );
         },
+      ));
+    }
+
+    if (canQueueItemNext(item)) {
+      actions.add(ItemContextAction(
+        icon: Icons.queue_play_next_rounded,
+        label: l10n.trackActionPlayNext,
+        onSelect: () => queueItemNext(context, item),
       ));
     }
 

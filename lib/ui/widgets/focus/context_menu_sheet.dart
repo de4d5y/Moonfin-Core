@@ -2,13 +2,16 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
+import 'package:get_it/get_it.dart';
 import 'package:moonfin_design/moonfin_design.dart';
 
 import '../../../data/models/aggregated_item.dart';
 import '../../../data/services/item_membership_service.dart';
+import '../../../data/services/remote_control_session_service.dart';
 import '../../../util/focus/input_mode_tracker.dart';
 import '../../../util/platform_detection.dart';
 import '../overlay_sheet.dart';
+import '../remote_queue_actions.dart';
 import 'context_action.dart';
 import 'focus_theme.dart';
 import 'menu_action_row.dart';
@@ -80,6 +83,7 @@ class _ContextMenuState extends State<_ContextMenu> {
   late List<ItemPlaylistMembership> _playlists;
   late List<ItemCollectionMembership> _collections;
   List<ItemContextAction> _actions = const [];
+  RemoteControlSessionService? _remoteSessions;
 
   @override
   void initState() {
@@ -91,12 +95,23 @@ class _ContextMenuState extends State<_ContextMenu> {
 
     // Only these types get the remove actions, so nothing else starts a scan.
     if (isContextMediaType(_item.type)) _pollMemberships();
+    if (isDirectlyPlayableQueueType(_item.type) &&
+        GetIt.instance.isRegistered<RemoteControlSessionService>()) {
+      _remoteSessions = GetIt.instance<RemoteControlSessionService>()
+        ..addListener(_onRemoteSessionsChanged);
+      unawaited(_remoteSessions!.refreshIfStale());
+    }
   }
 
   @override
   void dispose() {
+    _remoteSessions?.removeListener(_onRemoteSessionsChanged);
     FocusManager.instance.removeListener(_onFocusChanged);
     super.dispose();
+  }
+
+  void _onRemoteSessionsChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onFocusChanged() {

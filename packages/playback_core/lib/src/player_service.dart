@@ -1,5 +1,40 @@
 import 'stream_resolution_result.dart';
 
+class PlaybackQueueEntry {
+  final String itemId;
+  final String playlistItemId;
+
+  const PlaybackQueueEntry({
+    required this.itemId,
+    required this.playlistItemId,
+  });
+}
+
+class PlaybackQueueSnapshot {
+  final String? currentPlaylistItemId;
+  final List<PlaybackQueueEntry> entries;
+
+  const PlaybackQueueSnapshot({
+    required this.currentPlaylistItemId,
+    required this.entries,
+  });
+
+  String? currentPlaylistItemIdFor(String itemId) {
+    final currentId = currentPlaylistItemId;
+    if (currentId == null) return null;
+    for (final entry in entries) {
+      if (entry.playlistItemId == currentId && entry.itemId == itemId) {
+        return currentId;
+      }
+    }
+    return null;
+  }
+}
+
+abstract interface class PlaybackQueueAware {
+  void updatePlaybackQueue(PlaybackQueueSnapshot? snapshot);
+}
+
 abstract class PlayerService {
   Future<void> onPlaybackStart(
     dynamic mediaItem,

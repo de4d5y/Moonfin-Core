@@ -1,8 +1,9 @@
 import 'package:playback_core/playback_core.dart';
 import 'package:server_core/server_core.dart';
 
-class EmbyPlaySessionService implements PlayerService {
+class EmbyPlaySessionService implements PlayerService, PlaybackQueueAware {
   final MediaServerClient _client;
+  PlaybackQueueSnapshot? _queueSnapshot;
 
   /// The live stream id each session's start reported. Emby releases a
   /// reported stream once its session goes quiet, which covers a killed app
@@ -10,6 +11,29 @@ class EmbyPlaySessionService implements PlayerService {
   final _reportedLiveStreamIds = Expando<String>();
 
   EmbyPlaySessionService(this._client);
+
+  @override
+  void updatePlaybackQueue(PlaybackQueueSnapshot? snapshot) {
+    _queueSnapshot = snapshot;
+  }
+
+  ({String? playlistItemId, List<NowPlayingQueueItem>? nowPlayingQueue})
+  _queueFields(String itemId) {
+    final snapshot = _queueSnapshot;
+    if (snapshot == null || snapshot.entries.isEmpty) {
+      return (playlistItemId: null, nowPlayingQueue: null);
+    }
+    return (
+      playlistItemId: snapshot.currentPlaylistItemIdFor(itemId),
+      nowPlayingQueue: [
+        for (final entry in snapshot.entries)
+          NowPlayingQueueItem(
+            id: entry.itemId,
+            playlistItemId: entry.playlistItemId,
+          ),
+      ],
+    );
+  }
 
   @override
   Future<void> onPlaybackStart(
@@ -24,8 +48,10 @@ class EmbyPlaySessionService implements PlayerService {
         (resolution.liveStreamId?.isNotEmpty ?? false)) {
       _reportedLiveStreamIds[resolution] = resolution.liveStreamId;
     }
+    final itemId = MediaStreamResolver.extractItemId(mediaItem);
+    final queue = _queueFields(itemId);
     final report = PlaybackStartReport(
-      itemId: MediaStreamResolver.extractItemId(mediaItem),
+      itemId: itemId,
       mediaSourceId: resolution.mediaSourceId,
       playSessionId: resolution.playSessionId,
       liveStreamId: _reportedLiveStreamIds[resolution],
@@ -33,6 +59,8 @@ class EmbyPlaySessionService implements PlayerService {
       positionTicks: positionTicks,
       audioStreamIndex: audioStreamIndex,
       subtitleStreamIndex: subtitleStreamIndex,
+      playlistItemId: queue.playlistItemId,
+      nowPlayingQueue: queue.nowPlayingQueue,
     );
     await _client.playbackApi.reportPlaybackStart(report.toJson());
   }
@@ -48,8 +76,10 @@ class EmbyPlaySessionService implements PlayerService {
     int? volumeLevel,
     bool? isMuted,
   }) async {
+    final itemId = MediaStreamResolver.extractItemId(mediaItem);
+    final queue = _queueFields(itemId);
     final report = PlaybackProgressReport(
-      itemId: MediaStreamResolver.extractItemId(mediaItem),
+      itemId: itemId,
       mediaSourceId: resolution.mediaSourceId,
       playSessionId: resolution.playSessionId,
       liveStreamId: _reportedLiveStreamIds[resolution],
@@ -59,6 +89,8 @@ class EmbyPlaySessionService implements PlayerService {
       subtitleStreamIndex: subtitleStreamIndex,
       volumeLevel: volumeLevel,
       isMuted: isMuted ?? false,
+      playlistItemId: queue.playlistItemId,
+      nowPlayingQueue: queue.nowPlayingQueue,
     );
     await _client.playbackApi.reportPlaybackProgress(report.toJson());
   }

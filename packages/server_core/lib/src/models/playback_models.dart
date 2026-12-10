@@ -195,6 +195,21 @@ class PlaybackMediaSource {
   }
 }
 
+class NowPlayingQueueItem {
+  final String id;
+  final String playlistItemId;
+
+  const NowPlayingQueueItem({
+    required this.id,
+    required this.playlistItemId,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'Id': id,
+        'PlaylistItemId': playlistItemId,
+      };
+}
+
 class PlaybackStartReport {
   final String itemId;
   final String? mediaSourceId;
@@ -204,6 +219,8 @@ class PlaybackStartReport {
   final int? subtitleStreamIndex;
   final PlayMethod? playMethod;
   final int? positionTicks;
+  final String? playlistItemId;
+  final List<NowPlayingQueueItem>? nowPlayingQueue;
 
   const PlaybackStartReport({
     required this.itemId,
@@ -214,6 +231,8 @@ class PlaybackStartReport {
     this.subtitleStreamIndex,
     this.playMethod,
     this.positionTicks,
+    this.playlistItemId,
+    this.nowPlayingQueue,
   });
 
   Map<String, dynamic> toJson() => {
@@ -226,6 +245,10 @@ class PlaybackStartReport {
           'SubtitleStreamIndex': subtitleStreamIndex,
         if (playMethod != null) 'PlayMethod': playMethod!.toServerString(),
         if (positionTicks != null) 'PositionTicks': positionTicks,
+        if (playlistItemId != null) 'PlaylistItemId': playlistItemId,
+        if (nowPlayingQueue != null)
+          'NowPlayingQueue':
+              nowPlayingQueue!.map((entry) => entry.toJson()).toList(),
       };
 }
 
@@ -240,6 +263,8 @@ class PlaybackProgressReport {
   final bool isPaused;
   final bool isMuted;
   final int? volumeLevel;
+  final String? playlistItemId;
+  final List<NowPlayingQueueItem>? nowPlayingQueue;
 
   const PlaybackProgressReport({
     required this.itemId,
@@ -252,6 +277,8 @@ class PlaybackProgressReport {
     this.isPaused = false,
     this.isMuted = false,
     this.volumeLevel,
+    this.playlistItemId,
+    this.nowPlayingQueue,
   });
 
   Map<String, dynamic> toJson() => {
@@ -265,6 +292,10 @@ class PlaybackProgressReport {
         'IsPaused': isPaused,
         'IsMuted': isMuted,
         if (volumeLevel != null) 'VolumeLevel': volumeLevel,
+        if (playlistItemId != null) 'PlaylistItemId': playlistItemId,
+        if (nowPlayingQueue != null)
+          'NowPlayingQueue':
+              nowPlayingQueue!.map((entry) => entry.toJson()).toList(),
       };
 }
 

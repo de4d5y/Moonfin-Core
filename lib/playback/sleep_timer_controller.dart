@@ -76,8 +76,16 @@ class SleepTimerController extends ChangeNotifier {
     _totalRequested = _remaining;
     _lastActiveMode = SleepTimerMode.endOfChapter;
     _lastActiveDuration = _remaining;
+    final chapterItem = _manager.queueService.currentItem;
+    final chapterEntryId = _manager.queueService.currentPlaylistItemId;
     _positionSub = _manager.state.positionStream.listen(_onPositionTick);
-    _queueSub = _manager.queueService.queueChangedStream.listen((_) => cancel());
+    _queueSub = _manager.queueService.queueChangedStream.listen((_) {
+      if (identical(_manager.queueService.currentItem, chapterItem) &&
+          _manager.queueService.currentPlaylistItemId == chapterEntryId) {
+        return;
+      }
+      cancel();
+    });
     _tick = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_isPaused || !_manager.state.isPlaying) return;
       final next = _remaining - const Duration(seconds: 1);

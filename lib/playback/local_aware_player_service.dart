@@ -9,7 +9,7 @@ import '../data/repositories/offline_repository.dart';
 /// The manager fires these callbacks unawaited, so server failures while
 /// offline must be swallowed here. The sync service flushes the locally
 /// recorded progress on reconnect.
-class LocalAwarePlayerService implements PlayerService {
+class LocalAwarePlayerService implements PlayerService, PlaybackQueueAware {
   final PlayerService _inner;
   final OfflineRepository _offlineRepo;
   final bool Function() _canReachServer;
@@ -155,6 +155,14 @@ class LocalAwarePlayerService implements PlayerService {
   Future<void> stopTranscoding(StreamResolutionResult resolution) async {
     if (resolution.isLocalMedia) return;
     return _inner.stopTranscoding(resolution);
+  }
+
+  @override
+  void updatePlaybackQueue(PlaybackQueueSnapshot? snapshot) {
+    final inner = _inner;
+    if (inner is PlaybackQueueAware) {
+      inner.updatePlaybackQueue(snapshot);
+    }
   }
 
   @override

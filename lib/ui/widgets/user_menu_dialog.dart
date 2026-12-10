@@ -16,6 +16,7 @@ import '../../auth/repositories/user_repository.dart';
 import '../../auth/services/silo_household.dart';
 import '../../auth/store/authentication_store.dart';
 import '../../data/services/media_server_client_factory.dart';
+import '../../data/services/remote_control_session_service.dart';
 import '../../l10n/app_localizations.dart';
 import '../../data/services/pin_guard.dart';
 import '../../data/services/profile_picture_service.dart';
@@ -518,7 +519,15 @@ class _AccountDialogState extends State<_AccountDialog> {
         if (activeServerSupports((f) => f.supportsRemoteControl))
           action(l10n.remoteControl, () {
             Navigator.of(context).pop();
-            showRemoteControlDialog(context);
+            final initialSessionId =
+                GetIt.instance.isRegistered<RemoteControlSessionService>()
+                    ? GetIt.instance<RemoteControlSessionService>()
+                        .preferredSessionId
+                    : null;
+            showRemoteControlDialog(
+              context,
+              initialSessionId: initialSessionId,
+            );
           }),
       ],
     ];

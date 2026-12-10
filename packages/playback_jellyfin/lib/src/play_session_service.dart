@@ -5,8 +5,9 @@ import 'package:server_core/server_core.dart';
 
 import 'playback_exit_beacon.dart';
 
-class PlaySessionService implements PlayerService {
+class PlaySessionService implements PlayerService, PlaybackQueueAware {
   final MediaServerClient _client;
+  PlaybackQueueSnapshot? _queueSnapshot;
 
   /// The live stream id each session's start reported, which its stop has to
   /// report too so the server releases the stream.
@@ -17,6 +18,29 @@ class PlaySessionService implements PlayerService {
   final _stopped = Expando<bool>();
 
   PlaySessionService(this._client);
+
+  @override
+  void updatePlaybackQueue(PlaybackQueueSnapshot? snapshot) {
+    _queueSnapshot = snapshot;
+  }
+
+  ({String? playlistItemId, List<NowPlayingQueueItem>? nowPlayingQueue})
+  _queueFields(String itemId) {
+    final snapshot = _queueSnapshot;
+    if (snapshot == null || snapshot.entries.isEmpty) {
+      return (playlistItemId: null, nowPlayingQueue: null);
+    }
+    return (
+      playlistItemId: snapshot.currentPlaylistItemIdFor(itemId),
+      nowPlayingQueue: [
+        for (final entry in snapshot.entries)
+          NowPlayingQueueItem(
+            id: entry.itemId,
+            playlistItemId: entry.playlistItemId,
+          ),
+      ],
+    );
+  }
 
   @override
   Future<void> onPlaybackStart(
@@ -32,8 +56,10 @@ class PlaySessionService implements PlayerService {
         (resolution.liveStreamId?.isNotEmpty ?? false)) {
       _reportedLiveStreamIds[resolution] = resolution.liveStreamId;
     }
+    final itemId = MediaStreamResolver.extractItemId(mediaItem);
+    final queue = _queueFields(itemId);
     final report = PlaybackStartReport(
-      itemId: MediaStreamResolver.extractItemId(mediaItem),
+      itemId: itemId,
       mediaSourceId: resolution.mediaSourceId,
       playSessionId: resolution.playSessionId,
       liveStreamId: _reportedLiveStreamIds[resolution],
@@ -41,6 +67,8 @@ class PlaySessionService implements PlayerService {
       positionTicks: positionTicks,
       audioStreamIndex: audioStreamIndex,
       subtitleStreamIndex: subtitleStreamIndex,
+      playlistItemId: queue.playlistItemId,
+      nowPlayingQueue: queue.nowPlayingQueue,
     );
     await _client.playbackApi.reportPlaybackStart(report.toJson());
     _armExitBeacon(mediaItem, resolution, positionTicks ?? 0);
@@ -57,8 +85,10 @@ class PlaySessionService implements PlayerService {
     int? volumeLevel,
     bool? isMuted,
   }) async {
+    final itemId = MediaStreamResolver.extractItemId(mediaItem);
+    final queue = _queueFields(itemId);
     final report = PlaybackProgressReport(
-      itemId: MediaStreamResolver.extractItemId(mediaItem),
+      itemId: itemId,
       mediaSourceId: resolution.mediaSourceId,
       playSessionId: resolution.playSessionId,
       liveStreamId: _reportedLiveStreamIds[resolution],
@@ -68,6 +98,8 @@ class PlaySessionService implements PlayerService {
       subtitleStreamIndex: subtitleStreamIndex,
       volumeLevel: volumeLevel,
       isMuted: isMuted ?? false,
+      playlistItemId: queue.playlistItemId,
+      nowPlayingQueue: queue.nowPlayingQueue,
     );
     await _client.playbackApi.reportPlaybackProgress(report.toJson());
     _armExitBeacon(mediaItem, resolution, position.inMicroseconds * 10);

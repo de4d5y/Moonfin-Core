@@ -14,6 +14,7 @@ import '../navigation/app_router.dart';
 import '../util/error_message.dart';
 import '../../util/audio_labels.dart';
 import 'overlay_sheet.dart';
+import 'remote_control_dialog.dart';
 
 /// The cast sheet that's open. The controls and track sheets share it so they
 /// never stack, since the mini player stays tappable over the router's sheets.
@@ -198,6 +199,28 @@ void showCastControlsSheet(
               unawaited(_runCastAction(messenger, l10n, () => service.stop(kind)));
             },
           ),
+          if (kind == CastTargetKind.jellyfinSession &&
+              (service.activeTargetNotifier.value?.id.isNotEmpty ?? false))
+            ListTile(
+              leading: Icon(
+                Icons.queue_music_rounded,
+                color: AppColorScheme.onSurface,
+              ),
+              title: Text(
+                l10n.playerQueue,
+                style: TextStyle(color: AppColorScheme.onSurface),
+              ),
+              onTap: () {
+                final targetId = service.activeTargetNotifier.value?.id;
+                Navigator.of(ctx).pop();
+                if (targetId == null || targetId.isEmpty) return;
+                showRemoteControlDialog(
+                  context,
+                  initialSessionId: targetId,
+                  initialShowQueue: true,
+                );
+              },
+            ),
         ],
       ),
     ),
@@ -319,6 +342,17 @@ class _CastMiniPlayerContentState extends State<_CastMiniPlayerContent> {
 
   void _showFullControls() {
     showCastControlsSheet(_sheetContext, castService: _castService);
+  }
+
+  void _openRemoteQueue() {
+    if (_activeCastControlsToken != null) return;
+    final targetId = _castService.activeTargetNotifier.value?.id;
+    if (targetId == null || targetId.isEmpty) return;
+    showRemoteControlDialog(
+      _sheetContext,
+      initialSessionId: targetId,
+      initialShowQueue: true,
+    );
   }
 
   void _showTrackSelector({required bool audio}) {
@@ -506,25 +540,35 @@ class _CastMiniPlayerContentState extends State<_CastMiniPlayerContent> {
                           icon: Icon(Icons.stop_rounded, color: AppColorScheme.onSurface),
                           onPressed: () => _doAction(() => _castService.stop(_kind)),
                         ),
-                        if (_kind == CastTargetKind.jellyfinSession &&
-                            widget.item.isAudioLike) ...[
+                        if (_kind == CastTargetKind.jellyfinSession) ...[
                           IconButton(
-                            icon: Icon(Icons.skip_previous_rounded, color: AppColorScheme.onSurface),
-                            onPressed: () => _doAction(() => _castService.previousTrack(_kind)),
+                            icon: Icon(
+                              Icons.queue_music_rounded,
+                              color: AppColorScheme.onSurface,
+                            ),
+                            tooltip: l10n.playerQueue,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: _openRemoteQueue,
                           ),
-                          IconButton(
-                            icon: Icon(Icons.skip_next_rounded, color: AppColorScheme.onSurface),
-                            onPressed: () => _doAction(() => _castService.nextTrack(_kind)),
-                          ),
-                        ] else if (_kind == CastTargetKind.jellyfinSession) ...[
-                          IconButton(
-                            icon: Icon(Icons.subtitles_outlined, color: AppColorScheme.onSurface),
-                            onPressed: () => _showTrackSelector(audio: false),
-                          ),
-                          IconButton(
-                            icon: Icon(Icons.audiotrack_outlined, color: AppColorScheme.onSurface),
-                            onPressed: () => _showTrackSelector(audio: true),
-                          ),
+                          if (widget.item.isAudioLike) ...[
+                            IconButton(
+                              icon: Icon(Icons.skip_previous_rounded, color: AppColorScheme.onSurface),
+                              onPressed: () => _doAction(() => _castService.previousTrack(_kind)),
+                            ),
+                            IconButton(
+                              icon: Icon(Icons.skip_next_rounded, color: AppColorScheme.onSurface),
+                              onPressed: () => _doAction(() => _castService.nextTrack(_kind)),
+                            ),
+                          ] else ...[
+                            IconButton(
+                              icon: Icon(Icons.subtitles_outlined, color: AppColorScheme.onSurface),
+                              onPressed: () => _showTrackSelector(audio: false),
+                            ),
+                            IconButton(
+                              icon: Icon(Icons.audiotrack_outlined, color: AppColorScheme.onSurface),
+                              onPressed: () => _showTrackSelector(audio: true),
+                            ),
+                          ],
                         ],
                       ],
                     ),

@@ -181,6 +181,13 @@ class PlaybackManager implements AudioOwnable {
   final PlayerState state = PlayerState();
   final Set<PlayerBackend> _retainedBackends = <PlayerBackend>{};
   final List<StreamSubscription> _streamSubs = [];
+  StreamSubscription<void>? _queueReportSub;
+
+  PlaybackManager() {
+    _queueReportSub = queueService.queueChangedStream.listen(
+      _onQueueChangedForReporting,
+    );
+  }
   Timer? _progressTimer;
   _ProgressGeneration? _progressGeneration;
   StreamResolutionResult? _currentResolution;
@@ -1343,6 +1350,52 @@ class PlaybackManager implements AudioOwnable {
 
   void setPlayerService(PlayerService service) {
     _service = service;
+    _syncQueueToService(service);
+  }
+
+  PlaybackQueueSnapshot? _buildQueueSnapshot() {
+    final items = queueService.items;
+    final entryIds = queueService.entryIds;
+    final count = items.length < entryIds.length ? items.length : entryIds.length;
+    final entries = <PlaybackQueueEntry>[];
+    for (var i = 0; i < count; i++) {
+      final raw = items[i];
+      if (raw == null || raw is String || _isPreroll(raw)) continue;
+      String itemId;
+      try {
+        itemId = MediaStreamResolver.extractItemId(raw);
+      } catch (_) {
+        continue;
+      }
+      if (itemId.isEmpty) continue;
+      entries.add(
+        PlaybackQueueEntry(itemId: itemId, playlistItemId: entryIds[i]),
+      );
+    }
+    if (entries.isEmpty) return null;
+    return PlaybackQueueSnapshot(
+      currentPlaylistItemId: queueService.currentPlaylistItemId,
+      entries: List<PlaybackQueueEntry>.unmodifiable(entries),
+    );
+  }
+
+  void _syncQueueToService([PlayerService? target]) {
+    final service = target ?? _service;
+    if (service is PlaybackQueueAware) {
+      service.updatePlaybackQueue(_buildQueueSnapshot());
+    }
+  }
+
+  void _onQueueChangedForReporting(void _) {
+    _syncQueueToService();
+    final generation = _progressGeneration;
+    if (generation != null &&
+        !generation.ended &&
+        _progressTimer != null &&
+        identical(generation.item, queueService.currentItem)) {
+      _syncQueueToService(generation.service);
+      _reportProgress(generation);
+    }
   }
 
   void setResolverConfigurator(
@@ -4220,6 +4273,7 @@ class PlaybackManager implements AudioOwnable {
       }
     }
 
+    _syncQueueToService();
     _service?.onPlaybackStart(
       item,
       resolution,
@@ -4304,6 +4358,7 @@ class PlaybackManager implements AudioOwnable {
     }
     final service = generation.service;
     if (service == null) return;
+    _syncQueueToService(service);
     generation
       ..reporting = true
       ..reportPending = false;
@@ -6138,6 +6193,7 @@ class PlaybackManager implements AudioOwnable {
   }
 
   void dispose() {
+    _queueReportSub?.cancel();
     _liveRecoveryRetry?.cancel();
     _cancelLiveRecoveryProven();
     _endLiveStallWatch();

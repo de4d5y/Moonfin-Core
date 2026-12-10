@@ -49,6 +49,8 @@ import '../../data/utils/merged_copies.dart';
 import '../../data/services/plex_tv_service.dart';
 import '../../data/services/plugin_sync_service.dart';
 import '../../data/services/push_messaging_service.dart';
+import '../../data/services/remote_control_session_service.dart';
+import '../../data/services/remote_queue_protocol.dart';
 import '../../data/services/remote_search_session.dart';
 import '../../data/services/server_messages_service.dart';
 import '../../data/services/silo_playback_control_socket.dart';
@@ -93,6 +95,7 @@ class SessionRepository {
     'SetSubtitleStreamIndex',
     'SetRepeatMode',
     'SetShuffleQueue',
+    'PlayNext',
     'GoHome',
     'GoToSearch',
     'SendString',
@@ -411,6 +414,9 @@ class SessionRepository {
     if (GetIt.instance.isRegistered<RemoteMediaNotificationService>()) {
       GetIt.instance<RemoteMediaNotificationService>().clearSessions();
     }
+    if (GetIt.instance.isRegistered<RemoteControlSessionService>()) {
+      GetIt.instance<RemoteControlSessionService>().clear();
+    }
     resetUserScopedSingletons();
     setActiveStreamResolver(client);
     _cancelSocketIdleTimer();
@@ -707,6 +713,11 @@ class SessionRepository {
     }
     if (GetIt.instance.isRegistered<RemoteMediaNotificationService>()) {
       unawaited(GetIt.instance<RemoteMediaNotificationService>().refresh());
+    }
+    if (GetIt.instance.isRegistered<RemoteControlSessionService>()) {
+      unawaited(
+        GetIt.instance<RemoteControlSessionService>().refreshSessions(),
+      );
     }
   }
 
@@ -1125,6 +1136,9 @@ class SessionRepository {
     if (GetIt.instance.isRegistered<RemoteMediaNotificationService>()) {
       GetIt.instance<RemoteMediaNotificationService>().clearSessions();
     }
+    if (GetIt.instance.isRegistered<RemoteControlSessionService>()) {
+      GetIt.instance<RemoteControlSessionService>().clear();
+    }
     _socketHandler.disconnect();
 
     if (serverId != null) {
@@ -1285,6 +1299,11 @@ class SessionRepository {
     );
     if (GetIt.instance.isRegistered<RemoteMediaNotificationService>()) {
       unawaited(GetIt.instance<RemoteMediaNotificationService>().refresh());
+    }
+    if (GetIt.instance.isRegistered<RemoteControlSessionService>()) {
+      unawaited(
+        GetIt.instance<RemoteControlSessionService>().refreshSessions(),
+      );
     }
   }
 
@@ -1530,7 +1549,7 @@ class SessionRepository {
     );
     final items = loaded.whereType<AggregatedItem>().toList(growable: false);
 
-    if (items.isEmpty) {
+    if (items.isEmpty || generation != _remoteNavigationGeneration) {
       return;
     }
 
@@ -1542,13 +1561,33 @@ class SessionRepository {
         await _playRemoteItems(manager, items, startIndex, message, generation);
         break;
       case 'playnext':
-        for (final item in items.reversed) {
-          manager.queueService.insertNext(item);
+        if (manager.queueService.currentItem == null) {
+          await _playRemoteItems(
+            manager,
+            items,
+            startIndex,
+            message,
+            ++_remoteNavigationGeneration,
+          );
+        } else {
+          for (final item in items.reversed) {
+            manager.queueService.insertNext(item);
+          }
         }
         break;
       case 'playlast':
       case 'enqueue':
-        manager.queueService.addItems(items);
+        if (manager.queueService.currentItem == null) {
+          await _playRemoteItems(
+            manager,
+            items,
+            startIndex,
+            message,
+            ++_remoteNavigationGeneration,
+          );
+        } else {
+          manager.queueService.addItems(items);
+        }
         break;
       default:
         await _playRemoteItems(manager, items, startIndex, message, generation);
@@ -1834,6 +1873,8 @@ class SessionRepository {
         if (mode != null) {
           await _setShuffleMode(manager, mode);
         }
+      case 'playnext':
+        await _handleRemoteQueueCommand(manager, message.arguments);
       case 'gohome':
         _wakeRemoteScreen();
         final generation = ++_remoteNavigationGeneration;
@@ -1875,6 +1916,104 @@ class SessionRepository {
             ..receive(message.arguments);
           await _openRemoteSearch(manager, opened);
         }
+      default:
+        break;
+    }
+  }
+
+  int? _resolveQueueIndex(
+    QueueService queue,
+    Map<String, String> args, {
+    required bool allowIndexFallbackWhenIdMissing,
+  }) {
+    final playlistItemId = args[RemoteQueueProtocol.playlistItemIdKey];
+    if (playlistItemId != null && playlistItemId.isNotEmpty) {
+      final idx = queue.indexOfPlaylistItemId(playlistItemId);
+      return idx >= 0 ? idx : null;
+    }
+    if (!allowIndexFallbackWhenIdMissing) return null;
+    final rawIndex = _parseIntArg(args, RemoteQueueProtocol.indexKey);
+    if (rawIndex == null || rawIndex < 0 || rawIndex >= queue.length) {
+      return null;
+    }
+    return rawIndex;
+  }
+
+  Future<void> _handleRemoteQueueCommand(
+    PlaybackManager manager,
+    Map<String, String> args,
+  ) async {
+    final action = args[RemoteQueueProtocol.actionKey]?.toLowerCase();
+    if (action == null) {
+      final rawIds = args['ItemIds'] ?? args['itemIds'];
+      if (rawIds == null || rawIds.isEmpty) return;
+      final ids = rawIds
+          .split(',')
+          .map((id) => id.trim())
+          .where((id) => id.isNotEmpty)
+          .toList(growable: false);
+      if (ids.isEmpty) return;
+      await _handlePlayMessage(
+        PlayMessage(itemIds: ids, playCommand: 'PlayNext'),
+      );
+      return;
+    }
+
+    final queue = manager.queueService;
+    switch (action) {
+      case RemoteQueueProtocol.actionJump:
+        final targetIndex = _resolveQueueIndex(
+          queue,
+          args,
+          allowIndexFallbackWhenIdMissing: true,
+        );
+        if (targetIndex == null || targetIndex == queue.currentIndex) return;
+        await manager.playFromQueue(targetIndex);
+      case RemoteQueueProtocol.actionRemove:
+        final targetIndex = _resolveQueueIndex(
+          queue,
+          args,
+          allowIndexFallbackWhenIdMissing: true,
+        );
+        if (targetIndex == null) return;
+        if (targetIndex != queue.currentIndex) {
+          queue.removeAt(targetIndex);
+          return;
+        }
+        if (queue.length <= 1) {
+          await _stopRemotePlayback(manager);
+          return;
+        }
+        final wasLast = targetIndex == queue.length - 1;
+        if (wasLast && queue.repeatMode != RepeatMode.repeatAll) {
+          await _stopRemotePlayback(manager);
+          return;
+        }
+        final removedId = queue.playlistItemIdAt(targetIndex);
+        final nextIndex = targetIndex < queue.length - 1 ? targetIndex + 1 : 0;
+        await manager.playFromQueue(nextIndex);
+        final removeIdx = removedId != null
+            ? queue.indexOfPlaylistItemId(removedId)
+            : targetIndex;
+        if (removeIdx >= 0 && removeIdx != queue.currentIndex) {
+          queue.removeAt(removeIdx);
+        }
+      case RemoteQueueProtocol.actionReorder:
+        final fromIndex = _resolveQueueIndex(
+          queue,
+          args,
+          allowIndexFallbackWhenIdMissing: true,
+        );
+        final targetIndex = _parseIntArg(
+          args,
+          RemoteQueueProtocol.targetIndexKey,
+        );
+        if (fromIndex == null || targetIndex == null || queue.length <= 1) {
+          return;
+        }
+        final dest = targetIndex.clamp(0, queue.length - 1);
+        if (fromIndex == dest) return;
+        queue.moveItem(fromIndex, dest);
       default:
         break;
     }

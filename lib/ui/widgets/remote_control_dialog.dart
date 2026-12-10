@@ -5,15 +5,17 @@ import 'package:get_it/get_it.dart';
 import 'package:moonfin_design/moonfin_design.dart';
 import 'package:server_core/server_core.dart';
 
-import '../../data/services/socket_handler.dart';
 import '../../data/services/remote_command_queue.dart';
+import '../../data/services/remote_control_session_service.dart';
+import '../../data/services/remote_queue_protocol.dart';
 import '../../data/services/remote_volume_sender.dart';
+import '../../data/services/socket_handler.dart';
 import '../../l10n/app_localizations.dart';
 import '../util/error_message.dart';
 import 'bounded_network_image.dart';
 import 'overlay_sheet.dart';
-import 'remote_search_sheet.dart';
 import 'remote_navigation_pad.dart';
+import 'remote_search_sheet.dart';
 
 // The media notification can ask for the sheet while it is already open, or
 // before the route has built it.
@@ -23,6 +25,7 @@ State? _openRemoteControlSheet;
 void showRemoteControlDialog(
   BuildContext context, {
   String? initialSessionId,
+  bool initialShowQueue = false,
 }) {
   if (_remoteControlOpening || (_openRemoteControlSheet?.mounted ?? false)) {
     return;
@@ -32,14 +35,21 @@ void showRemoteControlDialog(
     context: context,
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
-    builder: (_) => _RemoteControlSheet(initialSessionId: initialSessionId),
+    builder: (_) => _RemoteControlSheet(
+      initialSessionId: initialSessionId,
+      initialShowQueue: initialShowQueue,
+    ),
   ).whenComplete(() => _remoteControlOpening = false);
 }
 
 class _RemoteControlSheet extends StatefulWidget {
-  const _RemoteControlSheet({this.initialSessionId});
+  const _RemoteControlSheet({
+    this.initialSessionId,
+    this.initialShowQueue = false,
+  });
 
   final String? initialSessionId;
+  final bool initialShowQueue;
 
   @override
   State<_RemoteControlSheet> createState() => _RemoteControlSheetState();
@@ -72,14 +82,30 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
   String? _searchDeviceId;
   bool _openingSearch = false;
   bool _appliedInitialSelection = false;
+  late bool _showQueue;
+  bool _pendingScrollToCurrent = false;
+  RemoteControlSessionService? _remoteSessions;
+  final Map<String, Map<String, dynamic>> _itemMetadata = {};
+  final Set<String> _fetchingItemIds = {};
+  final Set<String> _failedItemIds = {};
+  List<RemoteQueueEntry>? _optimisticQueue;
+  String? _optimisticQueueSessionId;
+  int _queueMutationSeq = 0;
+  int _pendingQueueMutations = 0;
+  Future<void> _queueMutationChain = Future.value();
 
   @override
   void initState() {
     super.initState();
     _remoteControlOpening = false;
     _openRemoteControlSheet = this;
+    _showQueue = widget.initialShowQueue;
+    _pendingScrollToCurrent = widget.initialShowQueue;
     _sessionApi = GetIt.instance<MediaServerClient>().sessionApi;
     _userId = GetIt.instance<MediaServerClient>().userId;
+    _remoteSessions = GetIt.instance.isRegistered<RemoteControlSessionService>()
+        ? GetIt.instance<RemoteControlSessionService>()
+        : null;
     WidgetsBinding.instance.addObserver(this);
     _load();
     _refreshTimer = Timer.periodic(
@@ -93,9 +119,15 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
           if (_selectedSession?['Id'] == sessionId) {
             _cancelNavigation();
             _cancelVolume();
-            setState(() => _selectedSession = null);
+            setState(() {
+              _selectedSession = null;
+              _optimisticQueue = null;
+              _optimisticQueueSessionId = null;
+              _showQueue = false;
+            });
           }
           _refresh();
+        case SessionsMessage():
         case PlayMessage():
         case PlaystateMessage():
         case GeneralCommandMessage():
@@ -289,16 +321,23 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
     if (_fetching) return;
     _fetching = true;
     final volumeRequest = _volumeRequest;
+    final loadStartSeq = _queueMutationSeq;
     try {
       final client = GetIt.instance<MediaServerClient>();
       if (!_sameAccount) {
         _cancelNavigation();
         _cancelVolume();
         _searchConnected.value = false;
+        _itemMetadata.clear();
+        _fetchingItemIds.clear();
+        _failedItemIds.clear();
         if (mounted) {
           setState(() {
             _sessions = [];
             _selectedSession = null;
+            _optimisticQueue = null;
+            _optimisticQueueSessionId = null;
+            _showQueue = false;
             _loading = false;
           });
         }
@@ -327,9 +366,15 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
         _cancelNavigation();
         _cancelVolume();
         _searchConnected.value = false;
+        _itemMetadata.clear();
+        _fetchingItemIds.clear();
+        _failedItemIds.clear();
         setState(() {
           _sessions = [];
           _selectedSession = null;
+          _optimisticQueue = null;
+          _optimisticQueueSessionId = null;
+          _showQueue = false;
           _loading = false;
         });
         return;
@@ -352,6 +397,7 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
                   s['DeviceId']?.toString() == _searchDeviceId,
             );
       }
+      _seedMetadataFromSessions(controllable);
       setState(() {
         _sessions = controllable;
         _loading = false;
@@ -368,19 +414,43 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
           if (_selectedSession == null) {
             _cancelNavigation();
             _cancelVolume();
+            _optimisticQueue = null;
+            _optimisticQueueSessionId = null;
+            _showQueue = false;
           }
         }
-        if (!_appliedInitialSelection && widget.initialSessionId != null) {
-          final initialSession = controllable
-              .where((s) => s['Id']?.toString() == widget.initialSessionId)
-              .firstOrNull;
-          if (initialSession != null) {
-            _appliedInitialSelection = true;
-            _selectedSession ??= initialSession;
+        if (!_appliedInitialSelection) {
+          final targetId =
+              widget.initialSessionId ?? _remoteSessions?.selectedSessionId;
+          if (targetId != null) {
+            final initialSession = controllable
+                .where((s) => s['Id']?.toString() == targetId)
+                .firstOrNull;
+            if (initialSession != null) {
+              _appliedInitialSelection = true;
+              _selectedSession ??= initialSession;
+            }
+          }
+        }
+        final selected = _selectedSession;
+        if (selected != null) {
+          final selectedId = selected['Id']?.toString();
+          if (selectedId != _optimisticQueueSessionId ||
+              (loadStartSeq == _queueMutationSeq &&
+                  _pendingQueueMutations == 0)) {
+            _optimisticQueue = null;
+            _optimisticQueueSessionId = null;
+          }
+          if (selected['NowPlayingItem'] == null &&
+              _effectiveQueueFor(selected).isEmpty) {
+            _showQueue = false;
           }
         }
         _reconcileVolume(volumeRequest);
       });
+      if (_selectedSession != null) {
+        unawaited(_hydrateQueueMetadata(_selectedSession!));
+      }
     } catch (e) {
       if (!mounted) return;
       _cancelNavigation();
@@ -536,10 +606,321 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
     }
   }
 
+  List<RemoteQueueEntry> _effectiveQueueFor(Map<String, dynamic> session) {
+    final sessionId = session['Id']?.toString();
+    if (_optimisticQueue != null &&
+        sessionId != null &&
+        sessionId == _optimisticQueueSessionId) {
+      return _optimisticQueue!;
+    }
+    return RemoteQueueProtocol.parseNowPlayingQueue(session);
+  }
+
+  void _seedMetadataFromSessions(List<Map<String, dynamic>> sessions) {
+    for (final session in sessions) {
+      _seedMetadataFromSession(session);
+    }
+  }
+
+  void _seedMetadataFromSession(Map<String, dynamic> session) {
+    final nowPlaying = session['NowPlayingItem'];
+    if (nowPlaying is Map) {
+      _storeMetadataEntry(nowPlaying);
+    }
+    final fullItems = session['NowPlayingQueueFullItems'];
+    if (fullItems is List) {
+      for (final item in fullItems) {
+        if (item is Map) {
+          _storeMetadataEntry(item);
+        }
+      }
+    }
+  }
+
+  void _storeMetadataEntry(Map raw) {
+    final id = raw['Id']?.toString();
+    final name = raw['Name']?.toString();
+    if (id == null || id.isEmpty || name == null || name.isEmpty) return;
+    final normId = RemoteQueueProtocol.normalizeId(id);
+    final mapped = Map<String, dynamic>.from(raw);
+    final existing = _itemMetadata[normId];
+    if (existing == null) {
+      _itemMetadata[normId] = mapped;
+    } else {
+      _itemMetadata[normId] = {...existing, ...mapped};
+    }
+  }
+
+  Future<void> _hydrateQueueMetadata(Map<String, dynamic> session) async {
+    if (!mounted || !_sameAccount) return;
+    final queue = _effectiveQueueFor(session);
+    final batch = <({String rawId, String normId})>[];
+    final seenInBatch = <String>{};
+    for (final entry in queue) {
+      final normId = RemoteQueueProtocol.normalizeId(entry.itemId);
+      if (normId.isEmpty ||
+          _itemMetadata.containsKey(normId) ||
+          _fetchingItemIds.contains(normId) ||
+          _failedItemIds.contains(normId) ||
+          !seenInBatch.add(normId)) {
+        continue;
+      }
+      batch.add((rawId: entry.itemId, normId: normId));
+      if (batch.length >= 50) break;
+    }
+    if (batch.isEmpty) return;
+
+    for (final item in batch) {
+      _fetchingItemIds.add(item.normId);
+    }
+
+    try {
+      final client = GetIt.instance<MediaServerClient>();
+      final result = await client.itemsApi.getItems(
+        ids: [for (final item in batch) item.rawId],
+        fields: 'PrimaryImageAspectRatio,BasicSyncInfo',
+        enableUserData: false,
+        enableTotalRecordCount: false,
+      );
+      if (!mounted || !_sameAccount) return;
+      final returned = <String>{};
+      final items = result['Items'];
+      if (items is List) {
+        for (final raw in items) {
+          if (raw is Map) {
+            _storeMetadataEntry(raw);
+            final id = raw['Id']?.toString();
+            if (id != null && id.isNotEmpty) {
+              returned.add(RemoteQueueProtocol.normalizeId(id));
+            }
+          }
+        }
+      }
+      for (final item in batch) {
+        if (!returned.contains(item.normId)) {
+          _failedItemIds.add(item.normId);
+        }
+      }
+    } catch (_) {
+      for (final item in batch) {
+        _failedItemIds.add(item.normId);
+      }
+    } finally {
+      for (final item in batch) {
+        _fetchingItemIds.remove(item.normId);
+      }
+      if (mounted && _sameAccount) {
+        setState(() {});
+        final selected = _selectedSession;
+        if (selected != null) {
+          final hasMore = _effectiveQueueFor(selected).any((entry) {
+            final normId = RemoteQueueProtocol.normalizeId(entry.itemId);
+            return normId.isNotEmpty &&
+                !_itemMetadata.containsKey(normId) &&
+                !_fetchingItemIds.contains(normId) &&
+                !_failedItemIds.contains(normId);
+          });
+          if (hasMore) {
+            unawaited(_hydrateQueueMetadata(selected));
+          }
+        }
+      }
+    }
+  }
+
+  Future<void> _enqueueQueueMutation(
+    String sessionId,
+    Future<void> Function() action,
+  ) {
+    final completer = Completer<void>();
+    _queueMutationChain = _queueMutationChain.then((_) async {
+      var decremented = false;
+      try {
+        if (!mounted ||
+            _suspended ||
+            !_sameAccount ||
+            _selectedSession?['Id']?.toString() != sessionId) {
+          return;
+        }
+        await action();
+        await Future.delayed(const Duration(milliseconds: 250));
+        if (mounted) {
+          _pendingQueueMutations = (_pendingQueueMutations - 1).clamp(0, 999);
+          decremented = true;
+          await _refresh();
+        }
+      } catch (error) {
+        if (mounted) {
+          setState(() {
+            _optimisticQueue = null;
+            _optimisticQueueSessionId = null;
+          });
+          final l10n = AppLocalizations.of(context);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                l10n.remoteCommandFailed(describeError(error, l10n)),
+              ),
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
+          );
+        }
+      } finally {
+        if (!decremented) {
+          _pendingQueueMutations = (_pendingQueueMutations - 1).clamp(0, 999);
+        }
+        if (mounted &&
+            _pendingQueueMutations == 0 &&
+            _selectedSession?['Id']?.toString() != _optimisticQueueSessionId) {
+          setState(() {
+            _optimisticQueue = null;
+            _optimisticQueueSessionId = null;
+          });
+        }
+        completer.complete();
+      }
+    });
+    return completer.future;
+  }
+
+  Future<void> _jumpToQueueItem(
+    int index,
+    RemoteQueueEntry entry,
+    List<RemoteQueueEntry> queue,
+  ) async {
+    final session = _selectedSession;
+    final sessionId = session?['Id']?.toString();
+    if (session == null || sessionId == null) return;
+    final allItemIds = [for (final item in queue) item.itemId];
+    await _run(() async {
+      final remoteSessions = _remoteSessions;
+      if (remoteSessions != null) {
+        await remoteSessions.jumpToQueueItem(
+          session,
+          playlistItemId: entry.playlistItemId,
+          index: index,
+          allItemIds: allItemIds,
+        );
+      } else if (RemoteQueueProtocol.supportsMoonfinQueueControl(session)) {
+        await _sessionApi.sendGeneralCommand(
+          sessionId,
+          RemoteQueueProtocol.commandName,
+          arguments: RemoteQueueProtocol.jumpArgs(
+            playlistItemId: entry.playlistItemId,
+            index: index,
+          ),
+        );
+      } else if (allItemIds.isNotEmpty && allItemIds.length <= 100) {
+        await _sessionApi.sendPlayCommand(
+          sessionId,
+          playCommand: 'PlayNow',
+          itemIds: allItemIds,
+          startIndex: index.clamp(0, allItemIds.length - 1),
+        );
+      }
+    });
+  }
+
+  Future<void> _removeQueueItem(int index, RemoteQueueEntry entry) async {
+    final session = _selectedSession;
+    final sessionId = session?['Id']?.toString();
+    if (session == null ||
+        sessionId == null ||
+        !RemoteQueueProtocol.supportsMoonfinQueueControl(session)) {
+      return;
+    }
+    final currentQueue = List<RemoteQueueEntry>.of(_effectiveQueueFor(session));
+    if (index < 0 || index >= currentQueue.length) return;
+    final nextQueue = List<RemoteQueueEntry>.of(currentQueue)..removeAt(index);
+
+    setState(() {
+      _queueMutationSeq++;
+      _pendingQueueMutations++;
+      _optimisticQueue = nextQueue;
+      _optimisticQueueSessionId = sessionId;
+    });
+
+    await _enqueueQueueMutation(sessionId, () async {
+      final remoteSessions = _remoteSessions;
+      if (remoteSessions != null) {
+        await remoteSessions.removeQueueItem(
+          session,
+          playlistItemId: entry.playlistItemId,
+          index: index,
+        );
+      } else {
+        await _sessionApi.sendGeneralCommand(
+          sessionId,
+          RemoteQueueProtocol.commandName,
+          arguments: RemoteQueueProtocol.removeArgs(
+            playlistItemId: entry.playlistItemId,
+            index: index,
+          ),
+        );
+      }
+    });
+  }
+
+  Future<void> _onReorderQueue(int oldIndex, int newIndex) async {
+    final session = _selectedSession;
+    final sessionId = session?['Id']?.toString();
+    if (session == null ||
+        sessionId == null ||
+        !RemoteQueueProtocol.supportsMoonfinQueueControl(session)) {
+      return;
+    }
+    final currentQueue = List<RemoteQueueEntry>.of(_effectiveQueueFor(session));
+    if (oldIndex < 0 || oldIndex >= currentQueue.length) return;
+    var targetIndex = newIndex.clamp(0, currentQueue.length);
+    if (targetIndex > oldIndex) targetIndex -= 1;
+    targetIndex = targetIndex.clamp(0, currentQueue.length - 1);
+    if (oldIndex == targetIndex) return;
+
+    final moved = currentQueue.removeAt(oldIndex);
+    currentQueue.insert(targetIndex, moved);
+
+    setState(() {
+      _queueMutationSeq++;
+      _pendingQueueMutations++;
+      _optimisticQueue = currentQueue;
+      _optimisticQueueSessionId = sessionId;
+    });
+
+    await _enqueueQueueMutation(sessionId, () async {
+      final remoteSessions = _remoteSessions;
+      if (remoteSessions != null) {
+        await remoteSessions.reorderQueueItem(
+          session,
+          playlistItemId: moved.playlistItemId,
+          fromIndex: oldIndex,
+          targetIndex: targetIndex,
+        );
+      } else {
+        await _sessionApi.sendGeneralCommand(
+          sessionId,
+          RemoteQueueProtocol.commandName,
+          arguments: RemoteQueueProtocol.reorderArgs(
+            playlistItemId: moved.playlistItemId,
+            index: oldIndex,
+            targetIndex: targetIndex,
+          ),
+        );
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final l10n = AppLocalizations.of(context);
+    final selected = _selectedSession;
+    final selectedQueue = selected == null
+        ? const <RemoteQueueEntry>[]
+        : _effectiveQueueFor(selected);
+    final showModeToggle =
+        selected != null &&
+        (selected['NowPlayingItem'] != null || selectedQueue.isNotEmpty);
+
     return DraggableScrollableSheet(
       expand: false,
       initialChildSize: 0.85,
@@ -586,6 +967,8 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
                 ],
               ),
             ),
+            if (showModeToggle)
+              _buildModeToggle(theme, l10n, selectedQueue.length),
             const Divider(height: 1),
             Expanded(
               child: _loading
@@ -629,17 +1012,77 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
                         ],
                       ),
                     )
+                  : (_showQueue && selected != null)
+                  ? _buildQueueTab(
+                      theme,
+                      l10n,
+                      scrollController,
+                      selected,
+                      selectedQueue,
+                    )
                   : ListView(
                       controller: scrollController,
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
                       children: [
                         ..._sessions.map(_buildSessionTile),
-                        if (_selectedSession != null) ...[
+                        if (selected != null) ...[
                           const SizedBox(height: 16),
                           ..._buildControls(theme),
                         ],
                       ],
                     ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildModeToggle(
+    ThemeData theme,
+    AppLocalizations l10n,
+    int queueCount,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+      child: Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
+          borderRadius: AppRadius.circular(12),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: _ModeTabButton(
+                key: const ValueKey('remote-tab-remote'),
+                icon: Icons.settings_remote_rounded,
+                label: l10n.remote,
+                selected: !_showQueue,
+                onTap: () {
+                  if (_showQueue) setState(() => _showQueue = false);
+                },
+              ),
+            ),
+            Expanded(
+              child: _ModeTabButton(
+                key: const ValueKey('remote-tab-queue'),
+                icon: Icons.queue_music_rounded,
+                label: '${l10n.audiobookQueue} ($queueCount)',
+                selected: _showQueue,
+                onTap: () {
+                  if (!_showQueue) {
+                    setState(() {
+                      _showQueue = true;
+                      _pendingScrollToCurrent = true;
+                    });
+                    final selected = _selectedSession;
+                    if (selected != null) {
+                      unawaited(_hydrateQueueMetadata(selected));
+                    }
+                  }
+                },
+              ),
             ),
           ],
         ),
@@ -674,17 +1117,32 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
         borderRadius: AppRadius.circular(14),
         child: InkWell(
           borderRadius: AppRadius.circular(14),
-          onTap: () => setState(() {
-            _cancelNavigation();
-            _cancelVolume();
-            _appliedInitialSelection = true;
-            _selectedSession = isSelected ? null : session;
-            // Another device has its own volume and position, so what was held
-            // for the last one doesn't carry over.
-            _volume = null;
-            _volumeSessionId = null;
-            _seekPosition = null;
-          }),
+          onTap: () {
+            final nextSelected = isSelected ? null : session;
+            setState(() {
+              _cancelNavigation();
+              _cancelVolume();
+              _appliedInitialSelection = true;
+              _selectedSession = nextSelected;
+              // Another device has its own volume and position, so what was held
+              // for the last one doesn't carry over.
+              _volume = null;
+              _volumeSessionId = null;
+              _seekPosition = null;
+              _optimisticQueue = null;
+              _optimisticQueueSessionId = null;
+              if (nextSelected == null) {
+                _showQueue = false;
+              } else {
+                _seedMetadataFromSession(nextSelected);
+                if (_showQueue) _pendingScrollToCurrent = true;
+              }
+            });
+            _remoteSessions?.selectSession(nextSelected);
+            if (nextSelected != null) {
+              unawaited(_hydrateQueueMetadata(nextSelected));
+            }
+          },
           child: Container(
             decoration: BoxDecoration(
               borderRadius: AppRadius.circular(14),
@@ -868,9 +1326,19 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
       ];
     }
 
+    final queue = _effectiveQueueFor(session);
+    final currentIndex = RemoteQueueProtocol.resolveCurrentQueueIndex(
+      session,
+      queue,
+    );
+
     return [
       ...navigation,
       _buildNowPlayingCard(theme, nowPlaying, positionTicks, runtimeTicks),
+      if (queue.isNotEmpty) ...[
+        const SizedBox(height: 12),
+        _buildQueuePreviewCard(theme, l10n, session, queue, currentIndex),
+      ],
       const SizedBox(height: 18),
       _buildTransportRow(theme, isPaused),
       const SizedBox(height: 18),
@@ -878,6 +1346,470 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
       const SizedBox(height: 14),
       _buildStopButton(theme, l10n),
     ];
+  }
+
+  Widget _buildQueuePreviewCard(
+    ThemeData theme,
+    AppLocalizations l10n,
+    Map<String, dynamic> session,
+    List<RemoteQueueEntry> queue,
+    int currentIndex,
+  ) {
+    final posLabel = currentIndex >= 0
+        ? '${currentIndex + 1} / ${queue.length}'
+        : '${queue.length}';
+    String? nextTitle;
+    if (currentIndex >= 0 && currentIndex + 1 < queue.length) {
+      final nextEntry = queue[currentIndex + 1];
+      final meta =
+          _itemMetadata[RemoteQueueProtocol.normalizeId(nextEntry.itemId)];
+      nextTitle = meta?['Name']?.toString();
+    }
+
+    return Material(
+      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.35),
+      borderRadius: AppRadius.circular(14),
+      child: InkWell(
+        key: const ValueKey('remote-open-queue'),
+        borderRadius: AppRadius.circular(14),
+        onTap: () {
+          setState(() {
+            _showQueue = true;
+            _pendingScrollToCurrent = true;
+          });
+          unawaited(_hydrateQueueMetadata(session));
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            borderRadius: AppRadius.circular(14),
+            border: Border.fromBorderSide(
+              ThemeRegistry.active.borders.chipBorder,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                Icons.queue_music_rounded,
+                size: 20,
+                color: theme.colorScheme.primary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${l10n.playerQueue} · $posLabel',
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (nextTitle != null && nextTitle.isNotEmpty)
+                      Text(
+                        '${l10n.upNext}: $nextTitle',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                color: theme.colorScheme.outline,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildQueueTab(
+    ThemeData theme,
+    AppLocalizations l10n,
+    ScrollController scrollController,
+    Map<String, dynamic> session,
+    List<RemoteQueueEntry> queue,
+  ) {
+    final currentIndex = RemoteQueueProtocol.resolveCurrentQueueIndex(
+      session,
+      queue,
+    );
+    final canEdit = RemoteQueueProtocol.supportsMoonfinQueueControl(session);
+    final playState = session['PlayState'] as Map<String, dynamic>?;
+    final isPaused = playState?['IsPaused'] as bool? ?? false;
+    final hasNowPlaying = session['NowPlayingItem'] is Map;
+
+    if (_pendingScrollToCurrent && currentIndex >= 0 && queue.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_showQueue || !_pendingScrollToCurrent) return;
+        _pendingScrollToCurrent = false;
+        _scrollToQueueIndex(scrollController, currentIndex, animate: false);
+      });
+    } else if (_pendingScrollToCurrent) {
+      _pendingScrollToCurrent = false;
+    }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+          child: Row(
+            children: [
+              Text(
+                queue.isEmpty
+                    ? '0 / 0'
+                    : '${currentIndex >= 0 ? currentIndex + 1 : 0} / ${queue.length}',
+                style: theme.textTheme.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const Spacer(),
+              IconButton(
+                icon: const Icon(Icons.skip_previous_rounded),
+                tooltip: l10n.playerPreviousQueueItem,
+                onPressed: queue.isNotEmpty
+                    ? () => _sendPlayState('PreviousTrack')
+                    : null,
+              ),
+              IconButton(
+                icon: Icon(
+                  isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
+                ),
+                tooltip: isPaused ? l10n.play : l10n.pause,
+                onPressed: hasNowPlaying
+                    ? () => _sendPlayState('PlayPause')
+                    : null,
+              ),
+              IconButton(
+                icon: const Icon(Icons.skip_next_rounded),
+                tooltip: l10n.playerNextQueueItem,
+                onPressed: queue.isNotEmpty
+                    ? () => _sendPlayState('NextTrack')
+                    : null,
+              ),
+              if (currentIndex >= 0)
+                IconButton(
+                  icon: const Icon(Icons.my_location_rounded, size: 20),
+                  tooltip: l10n.nowPlaying,
+                  onPressed: () => _scrollToQueueIndex(
+                    scrollController,
+                    currentIndex,
+                    animate: true,
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: queue.isEmpty
+              ? ListView(
+                  controller: scrollController,
+                  children: [
+                    const SizedBox(height: 48),
+                    Center(
+                      child: Text(
+                        l10n.queueIsEmpty,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.outline,
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              : canEdit
+              ? ReorderableListView.builder(
+                  scrollController: scrollController,
+                  buildDefaultDragHandles: false,
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                  itemCount: queue.length,
+                  onReorder: _onReorderQueue,
+                  proxyDecorator: (child, index, animation) => Material(
+                    color: Colors.transparent,
+                    elevation: 6,
+                    borderRadius: AppRadius.circular(12),
+                    child: child,
+                  ),
+                  itemBuilder: (context, index) => _buildQueueRow(
+                    theme,
+                    l10n,
+                    queue,
+                    index,
+                    currentIndex,
+                    canEdit: true,
+                  ),
+                )
+              : ListView.builder(
+                  controller: scrollController,
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                  itemCount: queue.length,
+                  itemBuilder: (context, index) => _buildQueueRow(
+                    theme,
+                    l10n,
+                    queue,
+                    index,
+                    currentIndex,
+                    canEdit: false,
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  void _scrollToQueueIndex(
+    ScrollController controller,
+    int index, {
+    required bool animate,
+  }) {
+    if (!controller.hasClients || index < 0) return;
+    const estimatedRowExtent = 76.0;
+    final offset = (index * estimatedRowExtent).clamp(
+      0.0,
+      controller.position.maxScrollExtent,
+    );
+    if (animate) {
+      unawaited(
+        controller.animateTo(
+          offset,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut,
+        ),
+      );
+    } else {
+      controller.jumpTo(offset);
+    }
+  }
+
+  Widget _buildQueueRow(
+    ThemeData theme,
+    AppLocalizations l10n,
+    List<RemoteQueueEntry> queue,
+    int index,
+    int currentIndex, {
+    required bool canEdit,
+  }) {
+    final entry = queue[index];
+    final isCurrent = index == currentIndex;
+    final meta = _itemMetadata[RemoteQueueProtocol.normalizeId(entry.itemId)];
+    final title = (meta?['Name']?.toString().isNotEmpty ?? false)
+        ? meta!['Name'].toString()
+        : l10n.unknownItem;
+    final subtitle = _queueItemSubtitle(l10n, meta);
+    final isAudio =
+        meta?['Type'] == 'Audio' ||
+        meta?['Type'] == 'AudioBook' ||
+        meta?['MediaType'] == 'Audio';
+    final thumbUrl = _queueThumbnailUrl(entry, meta);
+    final thumbWidth = isAudio ? 42.0 : 64.0;
+    final thumbHeight = isAudio ? 42.0 : 36.0;
+
+    return Padding(
+      key: ValueKey(entry.playlistItemId),
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Material(
+        color: isCurrent
+            ? theme.colorScheme.primaryContainer.withValues(alpha: 0.35)
+            : theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.25),
+        borderRadius: AppRadius.circular(12),
+        child: InkWell(
+          borderRadius: AppRadius.circular(12),
+          onTap: isCurrent
+              ? null
+              : () => unawaited(_jumpToQueueItem(index, entry, queue)),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              borderRadius: AppRadius.circular(12),
+              border: Border.all(
+                color: isCurrent
+                    ? theme.colorScheme.primary.withValues(alpha: 0.65)
+                    : theme.colorScheme.outlineVariant.withValues(alpha: 0.35),
+                width: isCurrent ? 1.5 : 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 26,
+                  child: Center(
+                    child: isCurrent
+                        ? Icon(
+                            Icons.equalizer_rounded,
+                            size: 18,
+                            color: theme.colorScheme.primary,
+                          )
+                        : Text(
+                            '${index + 1}',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                ClipRRect(
+                  borderRadius: AppRadius.circular(6),
+                  child: SizedBox(
+                    width: thumbWidth,
+                    height: thumbHeight,
+                    child: thumbUrl == null
+                        ? _queueThumbPlaceholder(theme, isAudio: isAudio)
+                        : BoundedNetworkImage(
+                            imageUrl: thumbUrl,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, _, _) =>
+                                _queueThumbPlaceholder(theme, isAudio: isAudio),
+                          ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: isCurrent
+                              ? FontWeight.w700
+                              : FontWeight.w600,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (subtitle.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (canEdit) ...[
+                  if (!isCurrent)
+                    IconButton(
+                      key: ValueKey('queue-remove-${entry.playlistItemId}'),
+                      tooltip: l10n.remove,
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                      onPressed: () =>
+                          unawaited(_removeQueueItem(index, entry)),
+                    ),
+                  ReorderableDragStartListener(
+                    index: index,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 8,
+                      ),
+                      child: Icon(
+                        Icons.drag_handle_rounded,
+                        size: 20,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _queueThumbPlaceholder(ThemeData theme, {required bool isAudio}) {
+    return Container(
+      color: theme.colorScheme.surfaceContainerHighest,
+      alignment: Alignment.center,
+      child: Icon(
+        isAudio ? Icons.music_note_rounded : Icons.movie_outlined,
+        size: 18,
+        color: theme.colorScheme.outline,
+      ),
+    );
+  }
+
+  String _queueItemSubtitle(
+    AppLocalizations l10n,
+    Map<String, dynamic>? meta,
+  ) {
+    if (meta == null) return '';
+    final type = meta['Type']?.toString();
+    final parts = <String>[];
+    if (type == 'Episode') {
+      final series = meta['SeriesName']?.toString();
+      if (series != null && series.isNotEmpty) parts.add(series);
+      final season = (meta['ParentIndexNumber'] as num?)?.toInt();
+      final episode = (meta['IndexNumber'] as num?)?.toInt();
+      if (season != null && episode != null) {
+        parts.add(l10n.seasonEpisodeLabel(season, episode));
+      } else if (episode != null) {
+        parts.add(l10n.episodeNumber(episode));
+      }
+    } else if (type == 'Audio' || type == 'AudioBook') {
+      final artists = (meta['Artists'] as List?)
+          ?.whereType<String>()
+          .where((s) => s.isNotEmpty)
+          .toList();
+      final artist = (artists != null && artists.isNotEmpty)
+          ? artists.join(', ')
+          : meta['AlbumArtist']?.toString();
+      if (artist != null && artist.isNotEmpty) parts.add(artist);
+      final album = meta['Album']?.toString();
+      if (album != null && album.isNotEmpty) parts.add(album);
+    } else {
+      if (type == 'Movie') parts.add(l10n.movie);
+      final year = (meta['ProductionYear'] as num?)?.toInt();
+      if (year != null) parts.add('$year');
+    }
+    final runtimeTicks = (meta['RunTimeTicks'] as num?)?.toInt();
+    if (runtimeTicks != null && runtimeTicks > 0) {
+      parts.add(_ticksToTime(runtimeTicks));
+    }
+    return parts.join(' · ');
+  }
+
+  String? _queueThumbnailUrl(
+    RemoteQueueEntry entry,
+    Map<String, dynamic>? meta,
+  ) {
+    final imageTags = meta?['ImageTags'];
+    final hasPrimary = imageTags is Map && imageTags['Primary'] != null;
+    final seriesId = meta?['SeriesId']?.toString();
+    final targetId = (!hasPrimary &&
+            meta?['Type'] == 'Episode' &&
+            seriesId != null &&
+            seriesId.isNotEmpty)
+        ? seriesId
+        : entry.itemId;
+    if (targetId.isEmpty) return null;
+    try {
+      return GetIt.instance<MediaServerClient>().imageApi.getPrimaryImageUrl(
+        targetId,
+        maxHeight: 160,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   Widget _buildIdleVolume(Map<String, dynamic> session, AppLocalizations l10n) {
@@ -1214,10 +2146,14 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
   String? _posterUrlFor(Map<String, dynamic> nowPlaying) {
     final id = nowPlaying['Id']?.toString();
     if (id == null || id.isEmpty) return null;
-    return GetIt.instance<MediaServerClient>().imageApi.getPrimaryImageUrl(
-      id,
-      maxHeight: 300,
-    );
+    try {
+      return GetIt.instance<MediaServerClient>().imageApi.getPrimaryImageUrl(
+        id,
+        maxHeight: 300,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   Widget _platformIcon(String client, ThemeData theme) {
@@ -1241,6 +2177,60 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
       icon = Icons.devices_other;
     }
     return Icon(icon, size: 13, color: theme.colorScheme.onSurfaceVariant);
+  }
+}
+
+class _ModeTabButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _ModeTabButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final fg = selected
+        ? theme.colorScheme.onPrimaryContainer
+        : theme.colorScheme.onSurfaceVariant;
+    return Material(
+      color: selected
+          ? theme.colorScheme.primaryContainer
+          : Colors.transparent,
+      borderRadius: AppRadius.circular(10),
+      child: InkWell(
+        borderRadius: AppRadius.circular(10),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 17, color: fg),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: fg,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 

@@ -3,6 +3,7 @@ import 'package:get_it/get_it.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../../data/services/remote_control_session_service.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../preference/bottom_nav_tabs.dart';
 import '../../../preference/preference_constants.dart';
@@ -187,6 +188,14 @@ void runBottomNavHubAction(BuildContext context, BottomNavHubAction action) {
     case BottomNavHubAction.quickConnect:
       showQuickConnectCodeDialog(context);
     case BottomNavHubAction.remoteControl:
-      showRemoteControlDialog(context);
+      final initialSessionId =
+          GetIt.instance.isRegistered<RemoteControlSessionService>()
+              ? GetIt.instance<RemoteControlSessionService>()
+                  .preferredSessionId
+              : null;
+      showRemoteControlDialog(
+        context,
+        initialSessionId: initialSessionId,
+      );
   }
 }

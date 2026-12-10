@@ -39,6 +39,8 @@ import '../../../widgets/navigation_layout.dart';
 import '../../../widgets/seerr/seerr_item_status.dart';
 import '../../../../util/seerr_credits.dart';
 import '../../../widgets/add_to_playlist_dialog.dart';
+import '../../../widgets/focus/context_menu_sheet.dart';
+import '../../../widgets/remote_queue_actions.dart';
 import '../../../widgets/track_action_dialog.dart';
 import '../detail_episode_images.dart';
 import '../detail_layout_metrics.dart';
@@ -2070,6 +2072,11 @@ class _MarqueeDetailContentState extends State<MarqueeDetailContent>
       imageUrl: _episodeImage(episode, m),
       aspectRatio: 16 / 9,
       onTap: () => _onEpisode(episode, index, m),
+      onLongPress: () => showContextMenu(
+        context,
+        episode,
+        onChanged: () => _vm.load(),
+      ),
       onHover: m.isPhone ? null : () => _itemModels.of(episode),
       selected: selected,
       // The mouse plays an episode straight away.
@@ -2599,8 +2606,12 @@ class _MarqueeDetailContentState extends State<MarqueeDetailContent>
         context,
         track: item,
         onPlay: () => unawaited(_playFrom(items, index)),
-        onPlayNext: () => manager.queueService.insertNext(item),
-        onAddToQueue: () => manager.queueService.addToQueue(item),
+        onPlayNext: () => hasActiveRemoteQueueTarget(item)
+            ? unawaited(queueItemNext(context, item))
+            : manager.queueService.insertNext(item),
+        onAddToQueue: () => hasActiveRemoteQueueTarget(item)
+            ? unawaited(queueItemLast(context, item))
+            : manager.queueService.addToQueue(item),
         onAddToPlaylist: () => AddToPlaylistDialog.show(
           context,
           itemIds: [item.id],

@@ -476,6 +476,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   String? _lastOutroMarkedItemId;
   bool _isNextUpAdvancing = false;
   int _consecutiveEpisodes = 0;
+  dynamic _lastQueueCurrentItem;
+  String? _lastQueueCurrentEntryId;
   StreamSubscription? _positionSub;
   StreamSubscription? _queueSub;
   StreamSubscription<dynamic>? _finishedItemStopSub;
@@ -1079,7 +1081,38 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         );
       }
     }
+    _lastQueueCurrentItem = _queue.currentItem;
+    _lastQueueCurrentEntryId = _queue.currentPlaylistItemId;
     _queueSub = _queue.queueChangedStream.listen((_) {
+      final prevItem = _lastQueueCurrentItem;
+      final prevEntryId = _lastQueueCurrentEntryId;
+      final currentItem = _queue.currentItem;
+      final currentEntryId = _queue.currentPlaylistItemId;
+      _lastQueueCurrentItem = currentItem;
+      _lastQueueCurrentEntryId = currentEntryId;
+
+      // In-place queue edits around the playing item leave it running, so
+      // keep segments, subtitles, HDR state, and consecutive count intact.
+      if (currentItem != null &&
+          identical(currentItem, prevItem) &&
+          currentEntryId == prevEntryId) {
+        if (!_queueButtonEligible) _closeQueuePanel();
+        unawaited(_pushMedia3UiMetadata());
+        setState(() {
+          if (_showNextUp) {
+            final updatedNext = _nextUpCandidate();
+            if (updatedNext != null) {
+              _nextUpItem = updatedNext;
+            } else if (_nextAirDate == null) {
+              _showNextUp = false;
+              _nextUpItem = null;
+              _manager.suppressAutoNext = false;
+            }
+          }
+        });
+        return;
+      }
+
       // A quick seek's target belongs to the item it started on.
       _directSeekSettle?.cancel();
       _directSeekTarget = null;

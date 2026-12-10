@@ -21,6 +21,7 @@ import '../../data/repositories/offline_repository.dart';
 import '../../data/services/blocked_content_gate.dart';
 import '../../data/services/library_scope_service.dart';
 import '../../data/services/media_server_client_factory.dart';
+import '../../data/services/remote_control_session_service.dart';
 import '../../data/repositories/seerr_repository.dart';
 import '../../data/repositories/tmdb_repository.dart';
 import '../../data/repositories/user_views_repository.dart';
@@ -312,6 +313,16 @@ void registerAppModule() {
           ? _getIt<MediaServerClient>()
           : null,
       clientFactory: _getIt<MediaServerClientFactory>(),
+    ),
+    dispose: (service) => service.dispose(),
+  );
+  _getIt.registerLazySingleton(
+    () => RemoteControlSessionService(
+      socketHandler: _getIt<SocketHandler>(),
+      castService: _getIt<CastService>(),
+      activeClient: () => _getIt.isRegistered<MediaServerClient>()
+          ? _getIt<MediaServerClient>()
+          : null,
     ),
     dispose: (service) => service.dispose(),
   );
