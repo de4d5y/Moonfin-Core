@@ -1381,8 +1381,8 @@ class PlaybackManager implements AudioOwnable {
 
   void _syncQueueToService([PlayerService? target]) {
     final service = target ?? _service;
-    if (service is PlaybackQueueAware) {
-      service.updatePlaybackQueue(_buildQueueSnapshot());
+    if (service case final PlaybackQueueAware queueAware) {
+      queueAware.updatePlaybackQueue(_buildQueueSnapshot());
     }
   }
 

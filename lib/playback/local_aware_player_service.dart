@@ -159,9 +159,8 @@ class LocalAwarePlayerService implements PlayerService, PlaybackQueueAware {
 
   @override
   void updatePlaybackQueue(PlaybackQueueSnapshot? snapshot) {
-    final inner = _inner;
-    if (inner is PlaybackQueueAware) {
-      inner.updatePlaybackQueue(snapshot);
+    if (_inner case final PlaybackQueueAware queueAware) {
+      queueAware.updatePlaybackQueue(snapshot);
     }
   }
 
