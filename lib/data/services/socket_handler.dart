@@ -13,6 +13,8 @@ import 'package:server_core/server_core.dart';
 import '../../auth/services/silo_token_storage.dart';
 import '../../preview/preview_mode.dart';
 import 'log_service.dart';
+import 'websocket_connect_stub.dart'
+    if (dart.library.io) 'websocket_connect_io.dart';
 import 'websocket_message_parser.dart';
 
 part 'silo_events_socket_client.dart';
@@ -94,11 +96,14 @@ abstract class _ReconnectingWebSocketClient implements ServerWebSocketClient {
   /// The url to open, or null when the client has nothing to connect with.
   Uri? buildUri();
 
+  /// Optional handshake headers for the WebSocket upgrade request.
+  Map<String, dynamic>? buildHeaders() => null;
+
   /// Opens the socket, or answers null when there is nothing to connect with.
   /// Jellyfin and Emby open [buildUri]. Silo first asks for a ticket.
   Future<WebSocketChannel?> openChannel() async {
     final uri = buildUri();
-    return uri == null ? null : WebSocketChannel.connect(uri);
+    return uri == null ? null : connectWebSocket(uri, headers: buildHeaders());
   }
 
   /// What to do with each frame the server sends.
@@ -280,7 +285,25 @@ class JellyfinWebSocketClient extends _ReconnectingWebSocketClient {
   Uri? buildUri() {
     final wsUrl = client.baseUrl.replaceFirst('http', 'ws');
     final token = client.accessToken ?? '';
-    return Uri.parse('$wsUrl/socket?ApiKey=$token');
+    String? deviceId;
+    try {
+      deviceId = client.deviceInfo.id;
+    } catch (_) {}
+    final query = StringBuffer('ApiKey=${Uri.encodeQueryComponent(token)}');
+    if (deviceId != null && deviceId.isNotEmpty) {
+      query.write('&deviceId=${Uri.encodeQueryComponent(deviceId)}');
+    }
+    return Uri.parse('$wsUrl/socket?$query');
+  }
+
+  @override
+  Map<String, dynamic>? buildHeaders() {
+    try {
+      final headers = serverAuthHeaders(client);
+      return headers.isEmpty ? null : headers;
+    } catch (_) {
+      return null;
+    }
   }
 
   @override

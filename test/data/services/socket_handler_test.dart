@@ -22,6 +22,13 @@ class _FakeClient implements MediaServerClient {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _FakeClientWithDevice extends _FakeClient {
+  _FakeClientWithDevice({required super.baseUrl, required this.deviceInfo});
+
+  @override
+  final DeviceInfo deviceInfo;
+}
+
 /// Answers `getItems` with an episode that has a season and show above it.
 class _FakeItems implements ItemsApi {
   final asked = <List<String>>[];
@@ -298,4 +305,56 @@ void main() {
       );
     });
   });
+
+  test(
+    'JellyfinWebSocketClient sends deviceId query param and MediaBrowser auth header',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final requestCompleter = Completer<({Uri uri, String? authorization})>();
+      server.listen((request) async {
+        if (!requestCompleter.isCompleted) {
+          requestCompleter.complete((
+            uri: request.uri,
+            authorization: request.headers.value(HttpHeaders.authorizationHeader),
+          ));
+        }
+        if (WebSocketTransformer.isUpgradeRequest(request)) {
+          final socket = await WebSocketTransformer.upgrade(request);
+          addTearDown(socket.close);
+        } else {
+          request.response.statusCode = HttpStatus.badRequest;
+          await request.response.close();
+        }
+      });
+
+      final client = JellyfinWebSocketClient(
+        _FakeClientWithDevice(
+          baseUrl: 'http://127.0.0.1:${server.port}',
+          deviceInfo: const DeviceInfo(
+            id: 'dev-1',
+            name: 'Phone',
+            appName: 'Moonfin for Android',
+            appVersion: '1.0',
+          ),
+        ),
+        connectTimeout: const Duration(seconds: 2),
+      );
+      addTearDown(client.dispose);
+
+      unawaited(client.connect());
+      final captured = await requestCompleter.future.timeout(
+        const Duration(seconds: 2),
+      );
+
+      expect(captured.uri.path, '/socket');
+      expect(captured.uri.queryParameters['ApiKey'], 'token');
+      expect(captured.uri.queryParameters['deviceId'], 'dev-1');
+      expect(captured.authorization, isNotNull);
+      expect(captured.authorization, contains('MediaBrowser'));
+      expect(captured.authorization, contains('Client="Moonfin for Android"'));
+      expect(captured.authorization, contains('DeviceId="dev-1"'));
+    },
+  );
 }

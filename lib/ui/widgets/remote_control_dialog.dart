@@ -5,6 +5,7 @@ import 'package:get_it/get_it.dart';
 import 'package:moonfin_design/moonfin_design.dart';
 import 'package:server_core/server_core.dart';
 
+import '../../data/services/log_service.dart';
 import '../../data/services/remote_command_queue.dart';
 import '../../data/services/remote_control_session_service.dart';
 import '../../data/services/remote_queue_protocol.dart';
@@ -86,12 +87,17 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
   bool _pendingScrollToCurrent = false;
   RemoteControlSessionService? _remoteSessions;
   String? _selfSessionId;
+  List<String> _selfSessionIds = const [];
   String? _syncedSessionId;
+  List<String> _syncedReplySessionIds = const [];
   DateTime? _lastSyncRequestAt;
+  Timer? _selfSessionRetryTimer;
+  bool _refreshQueued = false;
   StreamSubscription<void>? _socketConnSub;
   final RemoteQueueSnapshotAssembler _localSnapshotAssembler =
       RemoteQueueSnapshotAssembler();
   final Map<String, RemoteQueueSnapshot> _localSyncedQueues = {};
+  final Map<String, RemoteQueueSnapshot> _localSyncedQueuesBySessionId = {};
   bool _expandedFromSync = false;
   final Map<String, Map<String, dynamic>> _itemMetadata = {};
   final Set<String> _fetchingItemIds = {};
@@ -122,19 +128,32 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
       (_) => _refresh(),
     );
     try {
-      _socketConnSub = GetIt.instance<SocketHandler>().connections.listen(
-        (_) => _refresh(),
-      );
+      GetIt.instance<SocketHandler>().retryNow();
+    } catch (_) {}
+    try {
+      _socketConnSub = GetIt.instance<SocketHandler>().connections.listen((_) {
+        _syncedSessionId = null;
+        _syncedReplySessionIds = const [];
+        _lastSyncRequestAt = null;
+        unawaited(_refresh());
+      });
     } catch (_) {}
     _socketSub = GetIt.instance<SocketHandler>().events.listen((event) {
       switch (event) {
         case SessionEndedMessage(:final sessionId):
-          final endedDeviceId = _selectedSession?['Id'] == sessionId
-              ? _selectedSession?['DeviceId']?.toString()
+          final selected = _selectedSession;
+          final endedDeviceId = selected != null && selected['Id'] == sessionId
+              ? selected['DeviceId']?.toString()
               : null;
+          _localSyncedQueuesBySessionId.remove(sessionId);
           if (endedDeviceId != null) {
-            _localSyncedQueues.remove(endedDeviceId);
-            _localSnapshotAssembler.removeDevice(endedDeviceId);
+            final normEnded = RemoteQueueProtocol.normalizeDeviceId(
+              endedDeviceId,
+            );
+            if (normEnded.isNotEmpty) {
+              _localSyncedQueues.remove(normEnded);
+              _localSnapshotAssembler.removeDevice(normEnded);
+            }
           }
           if (_syncedSessionId == sessionId) {
             _syncedSessionId = null;
@@ -172,6 +191,8 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
 
   @override
   void dispose() {
+    _selfSessionRetryTimer?.cancel();
+    _selfSessionRetryTimer = null;
     _stopQueueSync();
     _remoteSessions?.removeListener(_onRemoteSessionsChanged);
     _socketConnSub?.cancel();
@@ -290,6 +311,9 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
       _cancelVolume();
     } else if (state == AppLifecycleState.resumed) {
       _suspended = false;
+      try {
+        GetIt.instance<SocketHandler>().retryNow();
+      } catch (_) {}
       unawaited(_refresh());
     }
   }
@@ -360,13 +384,17 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
     try {
       final client = GetIt.instance<MediaServerClient>();
       if (!_sameAccount) {
+        _selfSessionRetryTimer?.cancel();
+        _selfSessionRetryTimer = null;
         _stopQueueSync();
         _cancelNavigation();
         _cancelVolume();
         _searchConnected.value = false;
         _localSyncedQueues.clear();
+        _localSyncedQueuesBySessionId.clear();
         _localSnapshotAssembler.clear();
         _selfSessionId = null;
+        _selfSessionIds = const [];
         _itemMetadata.clear();
         _fetchingItemIds.clear();
         _failedItemIds.clear();
@@ -382,6 +410,15 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
         }
         return;
       }
+      String? selfDeviceId;
+      try {
+        selfDeviceId = client.deviceInfo.id;
+      } catch (_) {}
+      String? selfClientName;
+      try {
+        selfClientName = client.deviceInfo.appName;
+      } catch (_) {}
+
       List<Map<String, dynamic>> strictSessions = const [];
       try {
         strictSessions = await _sessionApi.getSessions(
@@ -389,26 +426,45 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
         );
       } catch (_) {}
 
+      final strictSelf = RemoteQueueProtocol.selectSelfSessionIds(
+        strictSessions,
+        selfDeviceId: selfDeviceId,
+        selfClientName: selfClientName,
+      );
+
       List<Map<String, dynamic>> fallbackSessions = const [];
+      List<Map<String, dynamic>> selfProbeSessions = const [];
       if (strictSessions.isEmpty) {
         try {
           fallbackSessions = await _sessionApi.getSessions();
         } catch (_) {}
+      } else if (!strictSelf.hasControllableMatch &&
+          strictSessions.any(
+            (s) =>
+                RemoteQueueProtocol.supportsMoonfinQueueControl(s) &&
+                s['NowPlayingItem'] is Map,
+          )) {
+        try {
+          selfProbeSessions = await _sessionApi.getSessions();
+        } catch (_) {}
       }
 
-      final sessions = _mergeUniqueSessions([
-        ...strictSessions,
-        ...fallbackSessions,
-      ]);
+      final sessions = strictSessions.isEmpty
+          ? _mergeUniqueSessions(fallbackSessions)
+          : _mergeUniqueSessions(strictSessions);
       if (!mounted) return;
       if (!_sameAccount) {
+        _selfSessionRetryTimer?.cancel();
+        _selfSessionRetryTimer = null;
         _stopQueueSync();
         _cancelNavigation();
         _cancelVolume();
         _searchConnected.value = false;
         _localSyncedQueues.clear();
+        _localSyncedQueuesBySessionId.clear();
         _localSnapshotAssembler.clear();
         _selfSessionId = null;
+        _selfSessionIds = const [];
         _itemMetadata.clear();
         _fetchingItemIds.clear();
         _failedItemIds.clear();
@@ -422,45 +478,54 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
         });
         return;
       }
-      String? selfDeviceId;
-      try {
-        selfDeviceId = client.deviceInfo.id;
-      } catch (_) {}
-      String? matchedSelfId;
-      var matchedSelfPreferred = false;
+      final selfMatch = RemoteQueueProtocol.selectSelfSessionIds(
+        selfProbeSessions.isEmpty
+            ? sessions
+            : _mergeUniqueSessions([...sessions, ...selfProbeSessions]),
+        selfDeviceId: selfDeviceId,
+        selfClientName: selfClientName,
+      );
+      if (selfMatch.allIds.isNotEmpty) {
+        _selfSessionIds = selfMatch.allIds;
+        _selfSessionId = selfMatch.primaryId;
+      }
       final controllable = <Map<String, dynamic>>[];
       for (final s in sessions) {
         final deviceId = s['DeviceId']?.toString();
-        if (selfDeviceId != null &&
-            deviceId != null &&
-            deviceId == selfDeviceId) {
-          final sid = s['Id']?.toString();
-          if (sid != null && sid.isNotEmpty) {
-            final isPreferred =
-                s['IsActive'] == true || s['SupportsRemoteControl'] == true;
-            if (matchedSelfId == null ||
-                (!matchedSelfPreferred && isPreferred)) {
-              matchedSelfId = sid;
-              matchedSelfPreferred = isPreferred;
-            }
-          }
+        if (RemoteQueueProtocol.sameDeviceId(deviceId, selfDeviceId)) {
           continue;
         }
         if (_isPotentiallyControllable(s)) {
           controllable.add(s);
         }
       }
-      if (matchedSelfId != null) {
-        _selfSessionId = matchedSelfId;
-      }
+      final now = DateTime.now();
       final activePlayingDevices = <String>{
         for (final s in controllable)
-          if (s['NowPlayingItem'] is Map && s['DeviceId'] != null)
-            s['DeviceId'].toString(),
+          if (s['NowPlayingItem'] is Map)
+            if (RemoteQueueProtocol.normalizeDeviceId(
+              s['DeviceId']?.toString(),
+            ) case final normId when normId.isNotEmpty)
+              normId,
       };
-      _localSyncedQueues.removeWhere(
-        (deviceId, _) => !activePlayingDevices.contains(deviceId),
-      );
+      final activePlayingSessionIds = <String>{
+        for (final s in controllable)
+          if (s['NowPlayingItem'] is Map && s['Id'] != null)
+            s['Id'].toString(),
+      };
+      _localSyncedQueues.removeWhere((normDeviceId, snapshot) {
+        final keep =
+            activePlayingDevices.contains(normDeviceId) ||
+            now.difference(snapshot.receivedAt) < const Duration(seconds: 5);
+        if (!keep) {
+          _localSnapshotAssembler.removeDevice(normDeviceId);
+        }
+        return !keep;
+      });
+      _localSyncedQueuesBySessionId.removeWhere((sessionId, snapshot) {
+        return !activePlayingSessionIds.contains(sessionId) &&
+            now.difference(snapshot.receivedAt) >= const Duration(seconds: 5);
+      });
       if (_searchSessionId != null) {
         _searchConnected.value =
             identical(client.sessionApi, _sessionApi) &&
@@ -481,7 +546,13 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
           _selectedSession = controllable
               .cast<Map<String, dynamic>?>()
               .firstWhere(
-                (s) => s?['Id'] == id && s?['DeviceId'] == deviceId,
+                (s) =>
+                    s?['Id'] == id &&
+                    (s?['DeviceId'] == deviceId ||
+                        RemoteQueueProtocol.sameDeviceId(
+                          s?['DeviceId']?.toString(),
+                          deviceId?.toString(),
+                        )),
                 orElse: () => null,
               );
           if (_selectedSession == null) {
@@ -523,8 +594,28 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
       });
       if (_selectedSession != null) {
         _maybeRequestQueueSync(_selectedSession!);
+        final needsSelfRetry =
+            _effectiveReplySessionIds().isEmpty &&
+            RemoteQueueProtocol.supportsMoonfinQueueControl(
+              _selectedSession!,
+            ) &&
+            _selectedSession!['NowPlayingItem'] is Map;
+        if (needsSelfRetry) {
+          _selfSessionRetryTimer ??= Timer(
+            const Duration(milliseconds: 1500),
+            () {
+              _selfSessionRetryTimer = null;
+              if (mounted) unawaited(_refresh());
+            },
+          );
+        } else {
+          _selfSessionRetryTimer?.cancel();
+          _selfSessionRetryTimer = null;
+        }
         unawaited(_hydrateQueueMetadata(_selectedSession!));
       } else {
+        _selfSessionRetryTimer?.cancel();
+        _selfSessionRetryTimer = null;
         _stopQueueSync();
       }
     } catch (e) {
@@ -538,6 +629,10 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
       });
     } finally {
       _fetching = false;
+      if (_refreshQueued && mounted) {
+        _refreshQueued = false;
+        unawaited(_load());
+      }
     }
   }
 
@@ -580,7 +675,10 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
   }
 
   Future<void> _refresh() async {
-    if (_fetching) return;
+    if (_fetching) {
+      _refreshQueued = true;
+      return;
+    }
     await _load();
   }
 
@@ -682,10 +780,37 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
     }
   }
 
-  RemoteQueueSnapshot? _syncedQueueFor(Map<String, dynamic> session) =>
-      _remoteSessions != null
-          ? _remoteSessions!.syncedQueueForSession(session)
-          : _localSyncedQueues[session['DeviceId']?.toString()];
+  void _logSync(
+    String message, {
+    LogLevel level = LogLevel.info,
+    Object? error,
+  }) {
+    if (!GetIt.instance.isRegistered<LogService>()) return;
+    GetIt.instance<LogService>().log(
+      LogCategory.network,
+      message,
+      level: level,
+      error: error,
+    );
+  }
+
+  RemoteQueueSnapshot? _syncedQueueFor(Map<String, dynamic> session) {
+    if (_remoteSessions != null) {
+      return _remoteSessions!.syncedQueueForSession(session);
+    }
+    final normDeviceId = RemoteQueueProtocol.normalizeDeviceId(
+      session['DeviceId']?.toString(),
+    );
+    if (normDeviceId.isNotEmpty) {
+      final byDevice = _localSyncedQueues[normDeviceId];
+      if (byDevice != null) return byDevice;
+    }
+    final sessionId = session['Id']?.toString().trim();
+    if (sessionId != null && sessionId.isNotEmpty) {
+      return _localSyncedQueuesBySessionId[sessionId];
+    }
+    return null;
+  }
 
   void _syncSelectionUiForSnapshot(Map<String, dynamic> selected) {
     final selectedId = selected['Id']?.toString();
@@ -726,34 +851,85 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
         selfDeviceId = GetIt.instance<MediaServerClient>().deviceInfo.id;
       }
     } catch (_) {}
-    if (selfDeviceId != null && chunk.sourceDeviceId == selfDeviceId) {
+    if (RemoteQueueProtocol.sameDeviceId(chunk.sourceDeviceId, selfDeviceId)) {
       return;
     }
     final snapshot = _localSnapshotAssembler.addChunk(chunk);
     if (snapshot == null || !mounted) return;
+    final normDeviceId = RemoteQueueProtocol.normalizeDeviceId(
+      snapshot.sourceDeviceId,
+    );
+    final sourceSessionId = snapshot.sourceSessionId;
     if (snapshot.entries.isEmpty) {
-      _localSyncedQueues.remove(snapshot.sourceDeviceId);
+      if (normDeviceId.isNotEmpty) {
+        _localSyncedQueues.remove(normDeviceId);
+      }
+      if (sourceSessionId != null && sourceSessionId.isNotEmpty) {
+        _localSyncedQueuesBySessionId.remove(sourceSessionId);
+      }
     } else {
-      _localSyncedQueues[snapshot.sourceDeviceId] = snapshot;
+      if (normDeviceId.isNotEmpty) {
+        _localSyncedQueues[normDeviceId] = snapshot;
+      }
+      if (sourceSessionId != null && sourceSessionId.isNotEmpty) {
+        _localSyncedQueuesBySessionId[sourceSessionId] = snapshot;
+      }
     }
+    _logSync(
+      'Local queue snapshot received: device=${snapshot.sourceDeviceId} '
+      'rev=${snapshot.revision} entries=${snapshot.entries.length}',
+    );
     final selected = _selectedSession;
     if (selected != null &&
-        selected['DeviceId']?.toString() == snapshot.sourceDeviceId) {
+        (RemoteQueueProtocol.sameDeviceId(
+              selected['DeviceId']?.toString(),
+              snapshot.sourceDeviceId,
+            ) ||
+            (sourceSessionId != null &&
+                selected['Id']?.toString() == sourceSessionId))) {
       _syncSelectionUiForSnapshot(selected);
     }
     setState(() {});
   }
 
-  void _maybeRequestQueueSync(Map<String, dynamic> session) {
+  List<String> _effectiveReplySessionIds() {
+    if (_selfSessionIds.isNotEmpty) return _selfSessionIds;
+    final serviceIds = _remoteSessions?.selfSessionIds;
+    if (serviceIds != null && serviceIds.isNotEmpty) return serviceIds;
+    final single = _selfSessionId;
+    if (single != null && single.isNotEmpty) return [single];
+    return const [];
+  }
+
+  static bool _sameIdList(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  void _maybeRequestQueueSync(
+    Map<String, dynamic> session, {
+    bool force = false,
+  }) {
     if (!mounted || _suspended || !_sameAccount) return;
     final sessionId = session['Id']?.toString();
-    final replySessionId = _selfSessionId ?? _remoteSessions?.selfSessionId;
+    final replyIds = _effectiveReplySessionIds();
     if (sessionId == null ||
         sessionId.isEmpty ||
-        replySessionId == null ||
-        replySessionId.isEmpty ||
         !RemoteQueueProtocol.supportsMoonfinQueueControl(session) ||
         session['NowPlayingItem'] is! Map) {
+      if (_syncedSessionId != null && _syncedSessionId != sessionId) {
+        _stopQueueSync();
+      }
+      return;
+    }
+    if (replyIds.isEmpty) {
+      _logSync(
+        'Queue sync deferred: self session ID not yet known '
+        '(target=$sessionId)',
+      );
       if (_syncedSessionId != null && _syncedSessionId != sessionId) {
         _stopQueueSync();
       }
@@ -764,39 +940,58 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
       _stopQueueSync();
     }
 
+    final repliesChanged = !_sameIdList(replyIds, _syncedReplySessionIds);
+    final serverQueue = RemoteQueueProtocol.parseServerNowPlayingQueue(session);
     final needsRetry =
-        RemoteQueueProtocol.parseServerNowPlayingQueue(session).isEmpty &&
         _syncedQueueFor(session) == null &&
-        (_lastSyncRequestAt == null ||
+        serverQueue.length <= 1 &&
+        (force ||
+            _lastSyncRequestAt == null ||
             DateTime.now().difference(_lastSyncRequestAt!) >=
                 const Duration(seconds: 4));
 
-    if (_syncedSessionId != sessionId || needsRetry) {
+    if (_syncedSessionId != sessionId ||
+        force ||
+        repliesChanged ||
+        needsRetry) {
       _syncedSessionId = sessionId;
+      _syncedReplySessionIds = List<String>.unmodifiable(replyIds);
       _lastSyncRequestAt = DateTime.now();
+      _logSync(
+        'Sending queue sync request: target=$sessionId '
+        'replies=${replyIds.join(',')}',
+      );
       unawaited(
         _sessionApi
             .sendGeneralCommand(
               sessionId,
               RemoteQueueProtocol.commandName,
               arguments: RemoteQueueProtocol.syncArgs(
-                replySessionId: replySessionId,
+                replySessionId: replyIds.first,
+                replySessionIds: replyIds,
+                targetSessionId: sessionId,
               ),
             )
-            .catchError((_) {}),
+            .catchError((Object e) {
+              _logSync(
+                'Queue sync request failed for target=$sessionId',
+                level: LogLevel.warning,
+                error: e,
+              );
+            }),
       );
     }
   }
 
   void _stopQueueSync() {
     final previous = _syncedSessionId;
-    final replyId = _selfSessionId ?? _remoteSessions?.selfSessionId;
+    final replyIds = _syncedReplySessionIds.isNotEmpty
+        ? _syncedReplySessionIds
+        : _effectiveReplySessionIds();
     _syncedSessionId = null;
+    _syncedReplySessionIds = const [];
     _lastSyncRequestAt = null;
-    if (previous == null ||
-        previous.isEmpty ||
-        replyId == null ||
-        replyId.isEmpty) {
+    if (previous == null || previous.isEmpty || replyIds.isEmpty) {
       return;
     }
     unawaited(
@@ -804,9 +999,18 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
           .sendGeneralCommand(
             previous,
             RemoteQueueProtocol.commandName,
-            arguments: RemoteQueueProtocol.unsyncArgs(replySessionId: replyId),
+            arguments: RemoteQueueProtocol.unsyncArgs(
+              replySessionId: replyIds.first,
+              replySessionIds: replyIds,
+            ),
           )
-          .catchError((_) {}),
+          .catchError((Object e) {
+            _logSync(
+              'Queue unsync failed for target=$previous',
+              level: LogLevel.warning,
+              error: e,
+            );
+          }),
     );
   }
 
@@ -1285,6 +1489,10 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
                     });
                     final selected = _selectedSession;
                     if (selected != null) {
+                      _maybeRequestQueueSync(
+                        selected,
+                        force: _syncedQueueFor(selected) == null,
+                      );
                       unawaited(_hydrateQueueMetadata(selected));
                     }
                   }
@@ -1589,6 +1797,10 @@ class _RemoteControlSheetState extends State<_RemoteControlSheet>
             _showQueue = true;
             _pendingScrollToCurrent = true;
           });
+          _maybeRequestQueueSync(
+            session,
+            force: _syncedQueueFor(session) == null,
+          );
           unawaited(_hydrateQueueMetadata(session));
         },
         child: Container(

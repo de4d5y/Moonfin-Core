@@ -1,10 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:get_it/get_it.dart';
 import 'package:server_core/server_core.dart';
 
 import 'cast/cast_service.dart';
 import 'cast/cast_target.dart';
+import 'log_service.dart';
 import 'remote_queue_protocol.dart';
 import 'socket_handler.dart';
 
@@ -19,10 +21,11 @@ class RemoteControlSessionService extends ChangeNotifier {
   List<Map<String, dynamic>> _sessions = const [];
   String? _selectedSessionId;
   String? _selectedDeviceId;
-  String? _selfSessionId;
+  List<String> _selfSessionIds = const [];
   final RemoteQueueSnapshotAssembler _snapshotAssembler =
       RemoteQueueSnapshotAssembler();
   final Map<String, RemoteQueueSnapshot> _syncedQueuesByDeviceId = {};
+  final Map<String, RemoteQueueSnapshot> _syncedQueuesBySessionId = {};
   DateTime? _lastFetchedAt;
   int _generation = 0;
   int _inFlightGeneration = -1;
@@ -54,10 +57,39 @@ class RemoteControlSessionService extends ChangeNotifier {
 
   String? get selectedSessionId => _selectedSessionId;
 
-  String? get selfSessionId => _selfSessionId;
+  String? get selfSessionId =>
+      _selfSessionIds.isEmpty ? null : _selfSessionIds.first;
 
-  RemoteQueueSnapshot? syncedQueueForSession(Map<String, dynamic> session) =>
-      _syncedQueuesByDeviceId[session['DeviceId']?.toString()];
+  List<String> get selfSessionIds => List.unmodifiable(_selfSessionIds);
+
+  RemoteQueueSnapshot? syncedQueueForSession(Map<String, dynamic> session) {
+    final normDeviceId = RemoteQueueProtocol.normalizeDeviceId(
+      session['DeviceId']?.toString(),
+    );
+    if (normDeviceId.isNotEmpty) {
+      final byDevice = _syncedQueuesByDeviceId[normDeviceId];
+      if (byDevice != null) return byDevice;
+    }
+    final sessionId = session['Id']?.toString().trim();
+    if (sessionId != null && sessionId.isNotEmpty) {
+      return _syncedQueuesBySessionId[sessionId];
+    }
+    return null;
+  }
+
+  void _logSync(
+    String message, {
+    LogLevel level = LogLevel.info,
+    Object? error,
+  }) {
+    if (!GetIt.instance.isRegistered<LogService>()) return;
+    GetIt.instance<LogService>().log(
+      LogCategory.network,
+      message,
+      level: level,
+      error: error,
+    );
+  }
 
   Map<String, dynamic>? get selectedSession {
     final id = _selectedSessionId;
@@ -172,8 +204,9 @@ class RemoteControlSessionService extends ChangeNotifier {
     _sessions = const [];
     _selectedSessionId = null;
     _selectedDeviceId = null;
-    _selfSessionId = null;
+    _selfSessionIds = const [];
     _syncedQueuesByDeviceId.clear();
+    _syncedQueuesBySessionId.clear();
     _snapshotAssembler.clear();
     _lastFetchedAt = null;
     if (!_disposed) {
@@ -186,36 +219,51 @@ class RemoteControlSessionService extends ChangeNotifier {
       return;
     }
     final sessionId = session['Id']?.toString();
-    final replyId = _selfSessionId;
-    if (sessionId == null ||
-        sessionId.isEmpty ||
-        replyId == null ||
-        replyId.isEmpty) {
-      return;
-    }
-    await _requireClient().sessionApi.sendGeneralCommand(
-      sessionId,
-      RemoteQueueProtocol.commandName,
-      arguments: RemoteQueueProtocol.syncArgs(replySessionId: replyId),
-    );
-  }
-
-  Future<void> stopQueueSync(Map<String, dynamic> session) async {
-    final sessionId = session['Id']?.toString();
-    final replyId = _selfSessionId;
-    if (sessionId == null ||
-        sessionId.isEmpty ||
-        replyId == null ||
-        replyId.isEmpty) {
+    final replyIds = _selfSessionIds;
+    if (sessionId == null || sessionId.isEmpty || replyIds.isEmpty) {
       return;
     }
     try {
       await _requireClient().sessionApi.sendGeneralCommand(
         sessionId,
         RemoteQueueProtocol.commandName,
-        arguments: RemoteQueueProtocol.unsyncArgs(replySessionId: replyId),
+        arguments: RemoteQueueProtocol.syncArgs(
+          replySessionId: replyIds.first,
+          replySessionIds: replyIds,
+          targetSessionId: sessionId,
+        ),
       );
-    } catch (_) {}
+    } catch (e) {
+      _logSync(
+        'Queue sync request failed for target=$sessionId',
+        level: LogLevel.warning,
+        error: e,
+      );
+    }
+  }
+
+  Future<void> stopQueueSync(Map<String, dynamic> session) async {
+    final sessionId = session['Id']?.toString();
+    final replyIds = _selfSessionIds;
+    if (sessionId == null || sessionId.isEmpty || replyIds.isEmpty) {
+      return;
+    }
+    try {
+      await _requireClient().sessionApi.sendGeneralCommand(
+        sessionId,
+        RemoteQueueProtocol.commandName,
+        arguments: RemoteQueueProtocol.unsyncArgs(
+          replySessionId: replyIds.first,
+          replySessionIds: replyIds,
+        ),
+      );
+    } catch (e) {
+      _logSync(
+        'Queue unsync failed for target=$sessionId',
+        level: LogLevel.warning,
+        error: e,
+      );
+    }
   }
 
   Future<void> sendPlayNext(String sessionId, List<String> itemIds) async {
@@ -360,9 +408,15 @@ class RemoteControlSessionService extends ChangeNotifier {
             endedDeviceId ??= s['DeviceId']?.toString();
           }
         }
+        _syncedQueuesBySessionId.remove(sessionId);
         if (endedDeviceId != null) {
-          _syncedQueuesByDeviceId.remove(endedDeviceId);
-          _snapshotAssembler.removeDevice(endedDeviceId);
+          final normEnded = RemoteQueueProtocol.normalizeDeviceId(
+            endedDeviceId,
+          );
+          if (normEnded.isNotEmpty) {
+            _syncedQueuesByDeviceId.remove(normEnded);
+            _snapshotAssembler.removeDevice(normEnded);
+          }
         }
         if (hadSession || _selectedSessionId == sessionId) {
           _sessions = List.unmodifiable([
@@ -384,14 +438,35 @@ class RemoteControlSessionService extends ChangeNotifier {
         if (RemoteQueueProtocol.isQueueSnapshotCommand(name, arguments)) {
           final chunk = RemoteQueueProtocol.parseSnapshotChunk(arguments);
           if (chunk != null &&
-              chunk.sourceDeviceId != _safeDeviceId(_activeClient())) {
+              !RemoteQueueProtocol.sameDeviceId(
+                chunk.sourceDeviceId,
+                _safeDeviceId(_activeClient()),
+              )) {
             final snapshot = _snapshotAssembler.addChunk(chunk);
             if (snapshot != null) {
+              final normDeviceId = RemoteQueueProtocol.normalizeDeviceId(
+                snapshot.sourceDeviceId,
+              );
+              final sourceSessionId = snapshot.sourceSessionId;
               if (snapshot.entries.isEmpty) {
-                _syncedQueuesByDeviceId.remove(snapshot.sourceDeviceId);
+                if (normDeviceId.isNotEmpty) {
+                  _syncedQueuesByDeviceId.remove(normDeviceId);
+                }
+                if (sourceSessionId != null && sourceSessionId.isNotEmpty) {
+                  _syncedQueuesBySessionId.remove(sourceSessionId);
+                }
               } else {
-                _syncedQueuesByDeviceId[snapshot.sourceDeviceId] = snapshot;
+                if (normDeviceId.isNotEmpty) {
+                  _syncedQueuesByDeviceId[normDeviceId] = snapshot;
+                }
+                if (sourceSessionId != null && sourceSessionId.isNotEmpty) {
+                  _syncedQueuesBySessionId[sourceSessionId] = snapshot;
+                }
               }
+              _logSync(
+                'Queue snapshot received: device=${snapshot.sourceDeviceId} '
+                'rev=${snapshot.revision} entries=${snapshot.entries.length}',
+              );
               notifyListeners();
             }
           }
@@ -437,10 +512,28 @@ class RemoteControlSessionService extends ChangeNotifier {
       return _sessions;
     }
 
+    final selfDeviceId = _safeDeviceId(client);
+    final selfClientName = _safeClientName(client);
+    final strictSelf = RemoteQueueProtocol.selectSelfSessionIds(
+      strictSessions,
+      selfDeviceId: selfDeviceId,
+      selfClientName: selfClientName,
+    );
+
     List<Map<String, dynamic>> fallbackSessions = const [];
+    List<Map<String, dynamic>> selfProbeSessions = const [];
     if (strictSessions.isEmpty) {
       try {
         fallbackSessions = await client.sessionApi.getSessions();
+      } catch (_) {}
+    } else if (!strictSelf.hasControllableMatch &&
+        strictSessions.any(
+          (s) =>
+              RemoteQueueProtocol.supportsMoonfinQueueControl(s) &&
+              s['NowPlayingItem'] is Map,
+        )) {
+      try {
+        selfProbeSessions = await client.sessionApi.getSessions();
       } catch (_) {}
     }
 
@@ -450,11 +543,15 @@ class RemoteControlSessionService extends ChangeNotifier {
       return _sessions;
     }
 
-    final merged = _mergeUniqueSessions([
-      ...strictSessions,
-      ...fallbackSessions,
-    ]);
-    _applySessionsSnapshot(merged, selfDeviceId: _safeDeviceId(client));
+    final merged = strictSessions.isEmpty
+        ? _mergeUniqueSessions(fallbackSessions)
+        : _mergeUniqueSessions(strictSessions);
+    _applySessionsSnapshot(
+      merged,
+      selfDeviceId: selfDeviceId,
+      selfClientName: selfClientName,
+      extraSelfSessions: selfProbeSessions,
+    );
     return _sessions;
   }
 
@@ -467,54 +564,86 @@ class RemoteControlSessionService extends ChangeNotifier {
     }
   }
 
+  String? _safeClientName(MediaServerClient? client) {
+    if (client == null) return null;
+    try {
+      return client.deviceInfo.appName;
+    } catch (_) {
+      return null;
+    }
+  }
+
   void _applySessionsSnapshot(
     List<Map<String, dynamic>> rawSessions, {
     String? selfDeviceId,
+    String? selfClientName,
+    List<Map<String, dynamic>> extraSelfSessions = const [],
   }) {
     if (_disposed) return;
     _lastFetchedAt = DateTime.now();
-    final selfId = selfDeviceId ?? _safeDeviceId(_activeClient());
+    final activeClient = _activeClient();
+    final selfId = selfDeviceId ?? _safeDeviceId(activeClient);
+    final clientName = selfClientName ?? _safeClientName(activeClient);
+    final merged = _mergeUniqueSessions(rawSessions);
+    final selfMatch = RemoteQueueProtocol.selectSelfSessionIds(
+      extraSelfSessions.isEmpty
+          ? merged
+          : _mergeUniqueSessions([...merged, ...extraSelfSessions]),
+      selfDeviceId: selfId,
+      selfClientName: clientName,
+    );
+    if (selfMatch.allIds.isNotEmpty) {
+      _selfSessionIds = selfMatch.allIds;
+    }
+
     final filtered = <Map<String, dynamic>>[];
-    String? matchedSelfId;
-    var matchedSelfPreferred = false;
-    for (final session in _mergeUniqueSessions(rawSessions)) {
+    for (final session in merged) {
       final deviceId = session['DeviceId']?.toString();
-      if (selfId != null && deviceId != null && deviceId == selfId) {
-        final sid = session['Id']?.toString();
-        if (sid != null && sid.isNotEmpty) {
-          final isPreferred =
-              session['IsActive'] == true ||
-              session['SupportsRemoteControl'] == true;
-          if (matchedSelfId == null ||
-              (!matchedSelfPreferred && isPreferred)) {
-            matchedSelfId = sid;
-            matchedSelfPreferred = isPreferred;
-          }
-        }
+      if (RemoteQueueProtocol.sameDeviceId(deviceId, selfId)) {
         continue;
       }
       if (_isPotentiallyControllable(session)) {
         filtered.add(session);
       }
     }
-    if (matchedSelfId != null) {
-      _selfSessionId = matchedSelfId;
-    }
 
+    final now = DateTime.now();
     final activePlayingDevices = <String>{
       for (final session in filtered)
-        if (session['NowPlayingItem'] is Map && session['DeviceId'] != null)
-          session['DeviceId'].toString(),
+        if (session['NowPlayingItem'] is Map)
+          if (RemoteQueueProtocol.normalizeDeviceId(
+            session['DeviceId']?.toString(),
+          ) case final normId when normId.isNotEmpty)
+            normId,
     };
-    _syncedQueuesByDeviceId.removeWhere(
-      (deviceId, _) => !activePlayingDevices.contains(deviceId),
-    );
+    final activePlayingSessionIds = <String>{
+      for (final session in filtered)
+        if (session['NowPlayingItem'] is Map && session['Id'] != null)
+          session['Id'].toString(),
+    };
+    _syncedQueuesByDeviceId.removeWhere((normDeviceId, snapshot) {
+      final keep =
+          activePlayingDevices.contains(normDeviceId) ||
+          now.difference(snapshot.receivedAt) < const Duration(seconds: 5);
+      if (!keep) {
+        _snapshotAssembler.removeDevice(normDeviceId);
+      }
+      return !keep;
+    });
+    _syncedQueuesBySessionId.removeWhere((sessionId, snapshot) {
+      return !activePlayingSessionIds.contains(sessionId) &&
+          now.difference(snapshot.receivedAt) >= const Duration(seconds: 5);
+    });
 
     if (_selectedSessionId != null) {
       Map<String, dynamic>? match;
       for (final session in filtered) {
         if (session['Id']?.toString() != _selectedSessionId) continue;
         if (_selectedDeviceId != null &&
+            !RemoteQueueProtocol.sameDeviceId(
+              session['DeviceId']?.toString(),
+              _selectedDeviceId,
+            ) &&
             session['DeviceId']?.toString() != _selectedDeviceId) {
           continue;
         }

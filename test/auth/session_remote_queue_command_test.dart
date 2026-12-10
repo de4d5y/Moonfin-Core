@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide RepeatMode;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get_it/get_it.dart';
 import 'package:go_router/go_router.dart';
@@ -645,4 +645,71 @@ void main() {
     expect(assembled.currentIndex, 205);
     expect(assembled.currentPlaylistItemId, 'playlistItem205');
   });
+
+  testWidgets(
+    'actionSync with TargetSessionId and ReplySessionIds pushes SourceSessionId to all reply sessions and unsyncs all',
+    (tester) async {
+      final router = await mountRouter(tester);
+      final clients = _EpisodeClientFactory();
+      final receiver = createReceiver(router, clients: clients);
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox());
+        receiver.dispose();
+        router.dispose();
+      });
+
+      manager.queueService.setQueue(
+        [_ep('ep-0'), _ep('ep-1'), _ep('ep-2')],
+        startIndex: 1,
+      );
+
+      await receiver.handleRemoteCommandForTest(
+        GeneralCommandMessage(
+          name: RemoteQueueProtocol.commandName,
+          arguments: RemoteQueueProtocol.syncArgs(
+            replySessionId: 'phone-ws',
+            replySessionIds: const ['phone-ws', 'phone-http'],
+            targetSessionId: 'tv-1',
+          ),
+        ),
+      );
+
+      final commands = clients.client.sessionApi.generalCommands;
+      expect(commands, hasLength(2));
+      expect(
+        commands.map((cmd) => cmd.sessionId).toList(),
+        ['phone-ws', 'phone-http'],
+      );
+
+      for (final cmd in commands) {
+        expect(cmd.name, RemoteQueueProtocol.commandName);
+        expect(
+          cmd.arguments?[RemoteQueueProtocol.sourceSessionIdKey],
+          'tv-1',
+        );
+        final chunk = RemoteQueueProtocol.parseSnapshotChunk(cmd.arguments!)!;
+        final snapshot = RemoteQueueSnapshotAssembler().addChunk(chunk)!;
+        expect(snapshot.sourceSessionId, 'tv-1');
+        expect(
+          snapshot.entries.map((e) => e.itemId).toList(),
+          ['ep-0', 'ep-1', 'ep-2'],
+        );
+      }
+
+      await receiver.handleRemoteCommandForTest(
+        GeneralCommandMessage(
+          name: RemoteQueueProtocol.commandName,
+          arguments: RemoteQueueProtocol.unsyncArgs(
+            replySessionId: 'phone-ws',
+            replySessionIds: const ['phone-ws', 'phone-http'],
+          ),
+        ),
+      );
+
+      manager.queueService.insertNext(_ep('ep-next'));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pump();
+      expect(commands, hasLength(2));
+    },
+  );
 }

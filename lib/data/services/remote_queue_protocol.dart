@@ -21,6 +21,7 @@ class RemoteQueueEntry {
 
 class RemoteQueueSnapshot {
   final String sourceDeviceId;
+  final String? sourceSessionId;
   final int revision;
   final String? currentPlaylistItemId;
   final int currentIndex;
@@ -29,6 +30,7 @@ class RemoteQueueSnapshot {
 
   const RemoteQueueSnapshot({
     required this.sourceDeviceId,
+    this.sourceSessionId,
     required this.revision,
     required this.currentPlaylistItemId,
     required this.currentIndex,
@@ -39,6 +41,7 @@ class RemoteQueueSnapshot {
 
 class RemoteQueueSnapshotChunk {
   final String sourceDeviceId;
+  final String? sourceSessionId;
   final int revision;
   final String? currentPlaylistItemId;
   final int currentIndex;
@@ -49,6 +52,7 @@ class RemoteQueueSnapshotChunk {
 
   const RemoteQueueSnapshotChunk({
     required this.sourceDeviceId,
+    this.sourceSessionId,
     required this.revision,
     required this.currentPlaylistItemId,
     required this.currentIndex,
@@ -62,6 +66,7 @@ class RemoteQueueSnapshotChunk {
 class _PendingSnapshot {
   final int revision;
   final int chunkCount;
+  String? sourceSessionId;
   String? currentPlaylistItemId;
   int currentIndex;
   final Map<int, List<RemoteQueueEntry>> chunks = {};
@@ -69,6 +74,7 @@ class _PendingSnapshot {
   _PendingSnapshot({
     required this.revision,
     required this.chunkCount,
+    this.sourceSessionId,
     required this.currentPlaylistItemId,
     required this.currentIndex,
   });
@@ -79,18 +85,25 @@ class RemoteQueueSnapshotAssembler {
   final Map<String, _PendingSnapshot> _pending = {};
 
   RemoteQueueSnapshot? addChunk(RemoteQueueSnapshotChunk chunk) {
-    if (chunk.chunkCount <= 0 ||
+    final deviceKey = RemoteQueueProtocol.normalizeDeviceId(chunk.sourceDeviceId);
+    if (deviceKey.isEmpty ||
+        chunk.chunkCount <= 0 ||
         chunk.chunkIndex < 0 ||
         chunk.chunkIndex >= chunk.chunkCount) {
       return null;
     }
 
-    final lastCompleted = _lastCompletedRevision[chunk.sourceDeviceId];
+    final chunkSessionId =
+        (chunk.sourceSessionId != null && chunk.sourceSessionId!.trim().isNotEmpty)
+            ? chunk.sourceSessionId!.trim()
+            : null;
+
+    final lastCompleted = _lastCompletedRevision[deviceKey];
     if (lastCompleted != null && chunk.revision <= lastCompleted) {
       return null;
     }
 
-    var pending = _pending[chunk.sourceDeviceId];
+    var pending = _pending[deviceKey];
     if (pending != null) {
       if (chunk.revision < pending.revision) {
         return null;
@@ -100,11 +113,17 @@ class RemoteQueueSnapshotAssembler {
         pending = _PendingSnapshot(
           revision: chunk.revision,
           chunkCount: chunk.chunkCount,
+          sourceSessionId: chunkSessionId,
           currentPlaylistItemId: chunk.currentPlaylistItemId,
           currentIndex: chunk.currentIndex,
         );
-        _pending[chunk.sourceDeviceId] = pending;
+        _pending[deviceKey] = pending;
       } else {
+        if (chunkSessionId != null &&
+            (pending.sourceSessionId == null ||
+                pending.sourceSessionId!.isEmpty)) {
+          pending.sourceSessionId = chunkSessionId;
+        }
         if (chunk.currentPlaylistItemId != null &&
             chunk.currentPlaylistItemId!.isNotEmpty) {
           pending.currentPlaylistItemId = chunk.currentPlaylistItemId;
@@ -117,10 +136,11 @@ class RemoteQueueSnapshotAssembler {
       pending = _PendingSnapshot(
         revision: chunk.revision,
         chunkCount: chunk.chunkCount,
+        sourceSessionId: chunkSessionId,
         currentPlaylistItemId: chunk.currentPlaylistItemId,
         currentIndex: chunk.currentIndex,
       );
-      _pending[chunk.sourceDeviceId] = pending;
+      _pending[deviceKey] = pending;
     }
 
     pending.chunks[chunk.chunkIndex] = chunk.entries;
@@ -135,11 +155,12 @@ class RemoteQueueSnapshotAssembler {
       entries.addAll(chunkEntries);
     }
 
-    _lastCompletedRevision[chunk.sourceDeviceId] = pending.revision;
-    _pending.remove(chunk.sourceDeviceId);
+    _lastCompletedRevision[deviceKey] = pending.revision;
+    _pending.remove(deviceKey);
 
     return RemoteQueueSnapshot(
       sourceDeviceId: chunk.sourceDeviceId,
+      sourceSessionId: pending.sourceSessionId,
       revision: pending.revision,
       currentPlaylistItemId: pending.currentPlaylistItemId,
       currentIndex: pending.currentIndex,
@@ -149,8 +170,10 @@ class RemoteQueueSnapshotAssembler {
   }
 
   void removeDevice(String deviceId) {
-    _lastCompletedRevision.remove(deviceId);
-    _pending.remove(deviceId);
+    final deviceKey = RemoteQueueProtocol.normalizeDeviceId(deviceId);
+    if (deviceKey.isEmpty) return;
+    _lastCompletedRevision.remove(deviceKey);
+    _pending.remove(deviceKey);
   }
 
   void clear() {
@@ -171,7 +194,10 @@ class RemoteQueueProtocol {
   static const String indexKey = 'Index';
   static const String targetIndexKey = 'TargetIndex';
   static const String replySessionIdKey = 'ReplySessionId';
+  static const String replySessionIdsKey = 'ReplySessionIds';
+  static const String targetSessionIdKey = 'TargetSessionId';
   static const String sourceDeviceIdKey = 'SourceDeviceId';
+  static const String sourceSessionIdKey = 'SourceSessionId';
   static const String revisionKey = 'Revision';
   static const String currentPlaylistItemIdKey = 'CurrentPlaylistItemId';
   static const String currentIndexKey = 'CurrentIndex';
@@ -191,6 +217,119 @@ class RemoteQueueProtocol {
   static const String actionSnapshot = 'snapshot';
 
   static String normalizeId(String id) => id.replaceAll('-', '').toLowerCase();
+
+  static String normalizeDeviceId(String? id) => id?.trim().toLowerCase() ?? '';
+
+  static bool sameDeviceId(String? a, String? b) {
+    final normA = normalizeDeviceId(a);
+    final normB = normalizeDeviceId(b);
+    return normA.isNotEmpty && normA == normB;
+  }
+
+  static List<String> _dedupeReplySessionIds(Iterable<String> rawIds) {
+    final unique = <String>[];
+    final seen = <String>{};
+    for (final raw in rawIds) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty || !seen.add(trimmed)) continue;
+      unique.add(trimmed);
+      if (unique.length >= 3) break;
+    }
+    return List<String>.unmodifiable(unique);
+  }
+
+  static List<String> parseReplySessionIds(Map<String, String> args) {
+    final single = args[replySessionIdKey];
+    final multi = args[replySessionIdsKey];
+    return _dedupeReplySessionIds([
+      if (single != null) single,
+      if (multi != null) ...multi.split(','),
+    ]);
+  }
+
+  /// Ranks same-device session candidates so WebSocket-backed controllable
+  /// sessions always win over HTTP-only sessions that happen to report
+  /// `IsActive == true`.
+  static ({String? primaryId, List<String> allIds, bool hasControllableMatch})
+  selectSelfSessionIds(
+    List<Map<String, dynamic>> sessions, {
+    required String? selfDeviceId,
+    String? selfClientName,
+  }) {
+    if (selfDeviceId == null || selfDeviceId.trim().isEmpty) {
+      return (primaryId: null, allIds: const [], hasControllableMatch: false);
+    }
+    final normalizedClient = selfClientName?.trim().toLowerCase() ?? '';
+    final byId =
+        <String, ({int score, DateTime? lastActivity, int index})>{};
+    var hasControllableMatch = false;
+
+    for (var i = 0; i < sessions.length; i++) {
+      final session = sessions[i];
+      final deviceId = session['DeviceId']?.toString();
+      if (!sameDeviceId(deviceId, selfDeviceId)) continue;
+      final id = session['Id']?.toString().trim() ?? '';
+      if (id.isEmpty) continue;
+
+      final supportsRemote = session['SupportsRemoteControl'] == true;
+      final supportsMedia = session['SupportsMediaControl'] == true;
+      if (supportsRemote || supportsMedia) {
+        hasControllableMatch = true;
+      }
+
+      var score = 0;
+      if (supportsRemote) score += 100;
+      if (supportsMedia) score += 50;
+      if (normalizedClient.isNotEmpty) {
+        final client =
+            session['Client']?.toString().trim().toLowerCase() ?? '';
+        if (client == normalizedClient) score += 20;
+      }
+      if (session['IsActive'] == true) score += 5;
+
+      final lastActivity = DateTime.tryParse(
+        session['LastActivityDate']?.toString() ?? '',
+      );
+      final existing = byId[id];
+      if (existing == null ||
+          score > existing.score ||
+          (score == existing.score &&
+              lastActivity != null &&
+              (existing.lastActivity == null ||
+                  lastActivity.isAfter(existing.lastActivity!)))) {
+        byId[id] = (score: score, lastActivity: lastActivity, index: i);
+      }
+    }
+
+    if (byId.isEmpty) {
+      return (primaryId: null, allIds: const [], hasControllableMatch: false);
+    }
+
+    final ordered = byId.entries.toList()
+      ..sort((a, b) {
+        final scoreCmp = b.value.score.compareTo(a.value.score);
+        if (scoreCmp != 0) return scoreCmp;
+        final aLast = a.value.lastActivity;
+        final bLast = b.value.lastActivity;
+        if (aLast != null && bLast != null) {
+          final cmp = bLast.compareTo(aLast);
+          if (cmp != 0) return cmp;
+        } else {
+          if (bLast != null) return 1;
+          if (aLast != null) return -1;
+        }
+        return a.value.index.compareTo(b.value.index);
+      });
+
+    final allIds = List<String>.unmodifiable(
+      ordered.take(3).map((e) => e.key),
+    );
+    return (
+      primaryId: allIds.isEmpty ? null : allIds.first,
+      allIds: allIds,
+      hasControllableMatch: hasControllableMatch,
+    );
+  }
 
   static bool supportsMoonfinQueueControl(Map<String, dynamic> session) {
     final client = session['Client']?.toString().toLowerCase() ?? '';
@@ -241,21 +380,44 @@ class RemoteQueueProtocol {
     targetIndexKey: '$targetIndex',
   };
 
-  static Map<String, String> syncArgs({required String replySessionId}) => {
-    actionKey: actionSync,
-    replySessionIdKey: replySessionId,
-  };
+  static Map<String, String> syncArgs({
+    required String replySessionId,
+    List<String> replySessionIds = const [],
+    String? targetSessionId,
+  }) {
+    final primary = replySessionId.trim();
+    final unique = _dedupeReplySessionIds([primary, ...replySessionIds]);
+    final trimmedTarget = targetSessionId?.trim();
+    return {
+      actionKey: actionSync,
+      replySessionIdKey:
+          primary.isNotEmpty ? primary : (unique.isEmpty ? '' : unique.first),
+      if (unique.length > 1) replySessionIdsKey: unique.join(','),
+      if (trimmedTarget != null && trimmedTarget.isNotEmpty)
+        targetSessionIdKey: trimmedTarget,
+    };
+  }
 
-  static Map<String, String> unsyncArgs({required String replySessionId}) => {
-    actionKey: actionUnsync,
-    replySessionIdKey: replySessionId,
-  };
+  static Map<String, String> unsyncArgs({
+    required String replySessionId,
+    List<String> replySessionIds = const [],
+  }) {
+    final primary = replySessionId.trim();
+    final unique = _dedupeReplySessionIds([primary, ...replySessionIds]);
+    return {
+      actionKey: actionUnsync,
+      replySessionIdKey:
+          primary.isNotEmpty ? primary : (unique.isEmpty ? '' : unique.first),
+      if (unique.length > 1) replySessionIdsKey: unique.join(','),
+    };
+  }
 
   static String _sanitizeEntryId(String id) =>
       id.replaceAll(',', '_').replaceAll(':', '_');
 
   static List<Map<String, String>> buildSnapshotChunks({
     required String sourceDeviceId,
+    String? sourceSessionId,
     required int revision,
     required String? currentPlaylistItemId,
     required int currentIndex,
@@ -282,12 +444,16 @@ class RemoteQueueProtocol {
         currentPlaylistItemId != null && currentPlaylistItemId.isNotEmpty
             ? _sanitizeEntryId(currentPlaylistItemId)
             : null;
+    final trimmedSourceSessionId = sourceSessionId?.trim();
+    final includeSourceSessionId =
+        trimmedSourceSessionId != null && trimmedSourceSessionId.isNotEmpty;
 
     if (window.isEmpty) {
       return [
         {
           actionKey: actionSnapshot,
           sourceDeviceIdKey: sourceDeviceId,
+          if (includeSourceSessionId) sourceSessionIdKey: trimmedSourceSessionId,
           revisionKey: '$revision',
           if (sanitizedCurrentId != null)
             currentPlaylistItemIdKey: sanitizedCurrentId,
@@ -313,6 +479,7 @@ class RemoteQueueProtocol {
       chunks.add({
         actionKey: actionSnapshot,
         sourceDeviceIdKey: sourceDeviceId,
+        if (includeSourceSessionId) sourceSessionIdKey: trimmedSourceSessionId,
         revisionKey: '$revision',
         if (sanitizedCurrentId != null)
           currentPlaylistItemIdKey: sanitizedCurrentId,
@@ -332,6 +499,11 @@ class RemoteQueueProtocol {
     if (args[actionKey]?.toLowerCase() != actionSnapshot) return null;
     final sourceDeviceId = args[sourceDeviceIdKey]?.trim() ?? '';
     if (sourceDeviceId.isEmpty) return null;
+    final rawSourceSessionId = args[sourceSessionIdKey]?.trim();
+    final sourceSessionId =
+        (rawSourceSessionId != null && rawSourceSessionId.isNotEmpty)
+            ? rawSourceSessionId
+            : null;
     final revision = int.tryParse(args[revisionKey] ?? '');
     final chunkIndex = int.tryParse(args[chunkIndexKey] ?? '');
     final chunkCount = int.tryParse(args[chunkCountKey] ?? '');
@@ -368,6 +540,7 @@ class RemoteQueueProtocol {
 
     return RemoteQueueSnapshotChunk(
       sourceDeviceId: sourceDeviceId,
+      sourceSessionId: sourceSessionId,
       revision: revision,
       currentPlaylistItemId: currentPlaylistItemId,
       currentIndex: currentIndex,
@@ -471,11 +644,22 @@ class RemoteQueueProtocol {
     }
 
     final sessionDeviceId = session['DeviceId']?.toString();
+    final sessionId = session['Id']?.toString().trim();
+    final snapshotSessionId = syncedSnapshot?.sourceSessionId?.trim();
+    final deviceMatches = sameDeviceId(
+      sessionDeviceId,
+      syncedSnapshot?.sourceDeviceId,
+    );
+    final sessionMatches =
+        snapshotSessionId != null &&
+        snapshotSessionId.isNotEmpty &&
+        sessionId != null &&
+        sessionId.isNotEmpty &&
+        snapshotSessionId == sessionId;
     final hasUsableSynced =
         syncedSnapshot != null &&
         syncedSnapshot.entries.isNotEmpty &&
-        sessionDeviceId != null &&
-        sessionDeviceId == syncedSnapshot.sourceDeviceId &&
+        (deviceMatches || sessionMatches) &&
         _snapshotMatchesNowPlaying(syncedSnapshot, nowPlaying);
     if (hasUsableSynced) {
       return syncedSnapshot.entries;

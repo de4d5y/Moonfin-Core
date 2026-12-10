@@ -37,6 +37,7 @@ import '../../data/services/cast/cast_service.dart';
 import '../../data/services/crash_report_service.dart';
 import '../../data/services/download_notification_service.dart';
 import '../../data/services/ios_widget_service.dart';
+import '../../data/services/log_service.dart';
 import '../../data/services/topshelf_service.dart';
 import '../../data/services/tv_channels_service.dart';
 import '../../data/services/watch_next_service.dart';
@@ -164,7 +165,8 @@ class SessionRepository {
 
   static const Duration _queueSyncTtl = Duration(minutes: 10);
   static const int _maxQueueSyncSubscribers = 8;
-  final Map<String, DateTime> _queueSyncSubscribers = {};
+  final Map<String, ({DateTime expiresAt, String? sourceSessionId})>
+  _queueSyncSubscribers = {};
   StreamSubscription<void>? _queueSyncSub;
   Timer? _queueSyncDebounce;
   int _queueSyncRevision = DateTime.now().millisecondsSinceEpoch;
@@ -1229,6 +1231,11 @@ class SessionRepository {
       (event) => unawaited(
         _handleRemoteCommand(event).catchError((Object error) {
           _logger.w('Remote command failed: ${error.runtimeType}');
+          _logQueueSync(
+            'Remote command failed (${error.runtimeType})',
+            level: LogLevel.warning,
+            error: error,
+          );
         }),
       ),
     );
@@ -1303,9 +1310,17 @@ class SessionRepository {
   /// the session back in a controllable state.
   void _bindCapabilityReporting(MediaServerClient client) {
     _socketConnectionSubscription?.cancel();
-    _socketConnectionSubscription = _socketHandler.connections.listen(
-      (_) => unawaited(_reportRemoteCapabilities(client)),
-    );
+    _socketConnectionSubscription = _socketHandler.connections.listen((_) {
+      unawaited(
+        _reportRemoteCapabilities(client).whenComplete(() {
+          if (GetIt.instance.isRegistered<RemoteControlSessionService>()) {
+            unawaited(
+              GetIt.instance<RemoteControlSessionService>().refreshSessions(),
+            );
+          }
+        }),
+      );
+    });
     if (GetIt.instance.isRegistered<RemoteMediaNotificationService>()) {
       unawaited(GetIt.instance<RemoteMediaNotificationService>().refresh());
     }
@@ -2032,16 +2047,26 @@ class SessionRepository {
         if (fromIndex == dest) return;
         queue.moveItem(fromIndex, dest);
       case RemoteQueueProtocol.actionSync:
-        final replySessionId =
-            args[RemoteQueueProtocol.replySessionIdKey]?.trim() ?? '';
-        if (replySessionId.isEmpty) return;
-        _subscribeQueueSync(manager, replySessionId);
-        await _pushQueueSnapshotTo(manager, [replySessionId]);
+        final replyIds = RemoteQueueProtocol.parseReplySessionIds(args);
+        if (replyIds.isEmpty) return;
+        final rawTarget = args[RemoteQueueProtocol.targetSessionIdKey]?.trim();
+        final sourceSessionId =
+            (rawTarget != null && rawTarget.isNotEmpty) ? rawTarget : null;
+        for (final replyId in replyIds) {
+          _subscribeQueueSync(
+            manager,
+            replyId,
+            sourceSessionId: sourceSessionId,
+          );
+        }
+        _logQueueSync(
+          'Queue sync subscribed: replies=${replyIds.join(',')} '
+          'items=${manager.queueService.length}',
+        );
+        await _pushQueueSnapshotTo(manager, replyIds);
       case RemoteQueueProtocol.actionUnsync:
-        final replySessionId =
-            args[RemoteQueueProtocol.replySessionIdKey]?.trim() ?? '';
-        if (replySessionId.isNotEmpty) {
-          _removeQueueSyncSubscriber(replySessionId);
+        for (final replyId in RemoteQueueProtocol.parseReplySessionIds(args)) {
+          _removeQueueSyncSubscriber(replyId);
         }
       case RemoteQueueProtocol.actionSnapshot:
         return;
@@ -2050,24 +2075,48 @@ class SessionRepository {
     }
   }
 
-  void _subscribeQueueSync(PlaybackManager manager, String replySessionId) {
+  void _logQueueSync(
+    String message, {
+    LogLevel level = LogLevel.info,
+    Object? error,
+  }) {
+    if (!GetIt.instance.isRegistered<LogService>()) return;
+    GetIt.instance<LogService>().log(
+      LogCategory.network,
+      message,
+      level: level,
+      error: error,
+    );
+  }
+
+  void _subscribeQueueSync(
+    PlaybackManager manager,
+    String replySessionId, {
+    String? sourceSessionId,
+  }) {
     final now = DateTime.now();
-    _queueSyncSubscribers.removeWhere((_, expiresAt) => !expiresAt.isAfter(now));
+    _queueSyncSubscribers.removeWhere((_, entry) => !entry.expiresAt.isAfter(now));
     if (!_queueSyncSubscribers.containsKey(replySessionId) &&
         _queueSyncSubscribers.length >= _maxQueueSyncSubscribers) {
       String? oldestId;
       DateTime? oldestExpiry;
       for (final entry in _queueSyncSubscribers.entries) {
-        if (oldestExpiry == null || entry.value.isBefore(oldestExpiry)) {
+        if (oldestExpiry == null ||
+            entry.value.expiresAt.isBefore(oldestExpiry)) {
           oldestId = entry.key;
-          oldestExpiry = entry.value;
+          oldestExpiry = entry.value.expiresAt;
         }
       }
       if (oldestId != null) {
         _queueSyncSubscribers.remove(oldestId);
       }
     }
-    _queueSyncSubscribers[replySessionId] = now.add(_queueSyncTtl);
+    final existingSourceId =
+        _queueSyncSubscribers[replySessionId]?.sourceSessionId;
+    _queueSyncSubscribers[replySessionId] = (
+      expiresAt: now.add(_queueSyncTtl),
+      sourceSessionId: sourceSessionId ?? existingSourceId,
+    );
     _queueSyncSub ??= manager.queueService.queueChangedStream.listen(
       (_) => _scheduleQueueSnapshotBroadcast(manager),
     );
@@ -2093,7 +2142,7 @@ class SessionRepository {
 
   void _scheduleQueueSnapshotBroadcast(PlaybackManager manager) {
     final now = DateTime.now();
-    _queueSyncSubscribers.removeWhere((_, expiresAt) => !expiresAt.isAfter(now));
+    _queueSyncSubscribers.removeWhere((_, entry) => !entry.expiresAt.isAfter(now));
     if (_queueSyncSubscribers.isEmpty) {
       _clearQueueSyncSubscribers();
       return;
@@ -2168,20 +2217,21 @@ class SessionRepository {
     final currentIndex = currentPlaylistItemId == null
         ? -1
         : entries.indexWhere((e) => e.playlistItemId == currentPlaylistItemId);
-
-    final chunks = RemoteQueueProtocol.buildSnapshotChunks(
-      sourceDeviceId: sourceDeviceId,
-      revision: ++_queueSyncRevision,
-      currentPlaylistItemId: currentPlaylistItemId,
-      currentIndex: currentIndex,
-      entries: entries,
-    );
+    final revision = ++_queueSyncRevision;
 
     for (final targetSessionId in subscriberIds) {
-      if (_stateController.isClosed ||
-          !_queueSyncSubscribers.containsKey(targetSessionId)) {
+      final subscriber = _queueSyncSubscribers[targetSessionId];
+      if (_stateController.isClosed || subscriber == null) {
         continue;
       }
+      final chunks = RemoteQueueProtocol.buildSnapshotChunks(
+        sourceDeviceId: sourceDeviceId,
+        sourceSessionId: subscriber.sourceSessionId,
+        revision: revision,
+        currentPlaylistItemId: currentPlaylistItemId,
+        currentIndex: currentIndex,
+        entries: entries,
+      );
       try {
         for (final chunk in chunks) {
           if (_stateController.isClosed ||
@@ -2194,7 +2244,19 @@ class SessionRepository {
             arguments: chunk,
           );
         }
-      } catch (_) {
+        _logQueueSync(
+          'Queue snapshot pushed to=$targetSessionId '
+          'entries=${entries.length} chunks=${chunks.length}',
+        );
+      } catch (e) {
+        final detail = e is DioException
+            ? 'HTTP ${e.response?.statusCode ?? e.type.name}'
+            : e.runtimeType.toString();
+        _logQueueSync(
+          'Queue snapshot push failed to=$targetSessionId ($detail)',
+          level: LogLevel.warning,
+          error: e,
+        );
         _removeQueueSyncSubscriber(targetSessionId);
       }
     }
